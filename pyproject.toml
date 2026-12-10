@@ -1,0 +1,15 @@
+[project]
+name = "dynstring100"
+version = "0.1.0"
+description = "DynString-100: Controlled OOD pattern induction, dynamic memory, and EBM benchmark"
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    "torch>=2.4.0",
+    "numpy>=1.26.0",
+    "matplotlib>=3.9.0",
+    "pytest>=8.0.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
