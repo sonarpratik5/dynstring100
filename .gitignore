@@ -1,6 +1,27 @@
+# Environments & caches
 .venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Large model weights, raw datasets, and temporary run shards
+*.pt
+*.pth
+*.ckpt
+*.mp4
+*.zip
+*.tar.gz
+partial_shards/
+clevrer_raw/
+clevrer_cache/
+checkpoints/
+checkpoints_*/
+
+# OS & editor junk
 .DS_Store
-*.egg-info/
+Thumbs.db
+*.swp
+.vscode/
+.idea/

@@ -1,22 +1,4 @@
-"""Final 3 Sanity-Check Controls for DynString-100 V2 Showdown (KEEP-EBM vs. KILL-EBM).
-
-Controls:
-  (a) M2b_soft_md_aug (3 seeds [42, 43, 44], 800 steps @ B=32, alpha_min=0.0):
-      Bitter-Lesson data-augmentation control trained on train_T2_c1 augmented on AB/CD
-      with ~5% matched-displacement 1-frame perturbations and ~15% mid-episode persistent
-      stride shifts STRICTLY within trained strides {1, 2, 3, 5} (ZERO k=0, 4, 6 leakage!).
-  (b) M2b_soft_resgate (3 seeds [42, 43, 44], 800 steps @ B=32, alpha_min=0.5):
-      Zero-EBM residual-norm Cauchy freeze + 2-step consistent-residual release control
-      trained on exact unaugmented train_T2_c1 and calibrated strictly on held-out AB/CD
-      batches via `calibrate_thresholds_from_loader`.
-  (c) Zero-retraining evaluation of saved checkpoints M1-Hard (SW W=16), M1-Soft (SW W=16),
-      and M3-Amort_hard on the exact V2 Matched-Displacement, g6, and Collision suites.
-
-Outputs:
-  - results/v2_controls_results.json
-  - results/fig6_v2_controls.png
-  - results/checkpoints_v2/<control>_s<seed>.pt
-"""
+"""Run DynString-100 ablation controls comparing residual gating against JEPA-EBM."""
 
 from __future__ import annotations
 
@@ -36,7 +18,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from data import (
+from dynstring100.data import (
     DEFAULT_K,
     DEFAULT_L,
     _frames_and_masks_from_positions,
@@ -44,7 +26,7 @@ from data import (
     sample_batch,
     step_wrap,
 )
-from eval_step1a import (
+from dynstring100.eval.step1a import (
     evaluate_immediate_glitch,
     evaluate_long_multishift,
     evaluate_shift_glitch_collision,
@@ -54,7 +36,7 @@ from eval_step1a import (
     sample_long_multishift_batches,
     sample_shift_glitch_collision_batches,
 )
-from eval_suites import (
+from dynstring100.eval.suites import (
     _needs_grad_at_eval,
     build_suite_a_cache,
     build_suite_b_cache,
@@ -64,9 +46,9 @@ from eval_suites import (
     evaluate_standard_split,
     predict_probs_and_tokens,
 )
-from models_dynamic import M2bResGate, build_dynamic_model, count_parameters
-from models_static import marginalized_copy_loss
-from run_v2_showdown import (
+from dynstring100.models.dynamic import M2bResGate, build_dynamic_model, count_parameters
+from dynstring100.models.static import marginalized_copy_loss
+from dynstring100.scripts.run_showdown import (
     KEY_SUMMARY_METRICS,
     evaluate_matched_displacement,
     get_device,
@@ -78,19 +60,18 @@ from run_v2_showdown import (
 )
 
 
-ROOT_DIR = Path(__file__).resolve().parent
-RESULTS_DIR = ROOT_DIR / "results"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+RESULTS_DIR = REPO_ROOT / "results"
+FIGURES_DIR = RESULTS_DIR / "figures"
 CKPT_V2_DIR = RESULTS_DIR / "checkpoints_v2"
 V2_SHOWDOWN_JSON = RESULTS_DIR / "v2_showdown_results.json"
 OUT_JSON = RESULTS_DIR / "v2_controls_results.json"
-OUT_FIG = RESULTS_DIR / "fig6_v2_controls.png"
+OUT_FIG = FIGURES_DIR / "fig6_v2_controls.png"
 
 
-# ---------------------------------------------------------------------------
 # Control (a): Leak-Free Matched-Displacement & Shift Data Augmentation (AB/CD ONLY)
-# ---------------------------------------------------------------------------
 
-# Strictly within trained strides {1, 2, 3, 5} — NEVER creates k=0, 4, or 6!
+# Strictly within trained strides {1, 2, 3, 5} — NEVER creates k=0, 4, or 6.
 ALLOWED_SHIFT_TARGETS: Dict[int, List[int]] = {
     1: [2],
     2: [1, 3],
@@ -108,10 +89,6 @@ def sample_train_t2_c1_md_aug(
 ) -> Dict[str, Any]:
     """Sample `train_T2_c1` (AB/CD only) augmented with in-vocabulary persistent shifts
     (~15% overall) and 1-frame MD perturbations (~5% overall), strictly within {1, 2, 3, 5}.
-
-    Because 4/6 of TRAIN_RULES are WRAP (66.7%), applying p_shift=0.22 on clean WRAP
-    episodes yields ~14-15% overall persistent shifts; applying p_md_glitch=0.16 on
-    eligible stride in {2, 3} WRAP episodes (2/6 = 33.3%) yields ~5% overall MD glitches.
     """
     base = sample_batch(batch_size, split="train_T2_c1", width_mode="mixed", rng=rng, device="cpu")
     frames = base["frames"].clone()
@@ -214,9 +191,7 @@ def verify_md_augmentation_no_b1_leakage(n_check: int = 1024, seed: int = 12345)
     }
 
 
-# ---------------------------------------------------------------------------
 # Control (b): ResGate Trigger X-Ray Diagnostics
-# ---------------------------------------------------------------------------
 
 
 def _collect_resgate_trigger_stats(
@@ -270,9 +245,7 @@ def collect_all_resgate_triggers(
     }
 
 
-# ---------------------------------------------------------------------------
 # Control (c): Static SW-M1 & M3-Amort Evaluation Wrapper
-# ---------------------------------------------------------------------------
 
 
 class SlidingWindowStaticAdapter(nn.Module):
@@ -295,9 +268,7 @@ class SlidingWindowStaticAdapter(nn.Module):
         return self.base_model.rollout(frames_ctx, steps=steps)
 
 
-# ---------------------------------------------------------------------------
 # Training Loop for Controls (a) & (b)
-# ---------------------------------------------------------------------------
 
 
 def train_control_run(
@@ -365,9 +336,7 @@ def train_control_run(
     return model, float(train_sec), {"n_params": n_params, "final_loss": last_loss}
 
 
-# ---------------------------------------------------------------------------
 # Summary & Paired Deltas vs M4-EYaad-v2_soft
-# ---------------------------------------------------------------------------
 
 
 def aggregate_controls(
@@ -386,7 +355,7 @@ def aggregate_controls(
                 "per_seed": vals,
             }
 
-    # Paired deltas: M4-EYaad-v2_soft (from v2_showdown_results.json) minus each new control!
+    # Paired deltas: M4-EYaad-v2_soft (from v2_showdown_results.json) minus each new control.
     paired: Dict[str, Dict[str, Any]] = {}
     if v2_showdown is not None and "M4-EYaad-v2_soft" in v2_showdown.get("per_seed", {}):
         m4_runs = v2_showdown["per_seed"]["M4-EYaad-v2_soft"]
@@ -423,9 +392,7 @@ def aggregate_controls(
     }
 
 
-# ---------------------------------------------------------------------------
-# Publication Figure 6: Final 7-Model KEEP-EBM vs KILL-EBM Showdown
-# ---------------------------------------------------------------------------
+# Publication Figure 6: Final 7-Model ResGate vs. JEPA-EBM Showdown
 
 
 def plot_fig6_v2_controls(
@@ -486,7 +453,7 @@ def plot_fig6_v2_controls(
 
     fig, axes = plt.subplots(2, 2, figsize=(16.5, 9.8))
 
-    # --- Panel A: Core Glitch vs Shift Metrics (7 Models) ---
+    # Panel A: Core Glitch vs Shift Metrics (7 Models)
     ax = axes[0, 0]
     metrics_a = [
         ("g6_lag0_t8", "g6 Lag-0\n(Teleport)"),
@@ -509,7 +476,7 @@ def plot_fig6_v2_controls(
     ax.set_title("A. 7-Model Showdown: Teleport, Collision & Matched-Displacement")
     ax.legend(loc="upper center", ncol=4, fontsize=7.6, frameon=True, framealpha=0.92)
 
-    # --- Panel B: 3-Seed Head-to-Head on Full Suite (Controls a & b vs M4-EYaad-v2) ---
+    # Panel B: 3-Seed Head-to-Head on Full Suite (Controls a & b vs M4-EYaad-v2)
     ax = axes[0, 1]
     four_models = [
         ("M2b_floor", "#4C72B0", _from_3seed(v2_s, "M2b_soft_floor")),
@@ -540,7 +507,7 @@ def plot_fig6_v2_controls(
     ax.set_title("B. KEEP-EBM vs. KILL-EBM: Controls (a) & (b) vs. M4-EYaad-v2")
     ax.legend(loc="lower right", ncol=2, fontsize=7.8, frameon=True, framealpha=0.92)
 
-    # --- Panel C: Per-Seed Stability Scatter (MD-G-Frame t8 vs g6 Lag-0) ---
+    # Panel C: Per-Seed Stability Scatter (MD-G-Frame t8 vs g6 Lag-0)
     ax = axes[1, 0]
     scatter_specs = [
         ("M2b_soft", v2_s["M2b_soft"], "#DD8452", "o"),
@@ -561,7 +528,7 @@ def plot_fig6_v2_controls(
     ax.set_title("C. Per-Seed Glitch Robustness Stability (Upper-Right = Best)")
     ax.legend(loc="lower right", fontsize=8.0, frameon=True, framealpha=0.92)
 
-    # --- Panel D: Trigger Firing X-Ray Comparison (M2b_ResGate vs M4-EYaad-v2) ---
+    # Panel D: Trigger Firing X-Ray Comparison (M2b_ResGate vs M4-EYaad-v2)
     ax = axes[1, 1]
     rg_tr = ctrl_res["summary"]["resgate_trigger_summary"]
     m4_tr = v2_showdown["summary"]["m4v2_trigger_summary"]
@@ -597,9 +564,7 @@ def plot_fig6_v2_controls(
     plt.close(fig)
 
 
-# ---------------------------------------------------------------------------
 # Main Runner
-# ---------------------------------------------------------------------------
 
 
 def main() -> None:
@@ -626,7 +591,7 @@ def main() -> None:
     aug_audit = verify_md_augmentation_no_b1_leakage(n_check=1024)
     print(f"[Audit Control (a) Augmentation] {aug_audit}", flush=True)
 
-    # Pre-generate EXACT same deterministic unseen-XY evaluation suites as run_v2_showdown.py!
+    # Pre-generate EXACT same deterministic unseen-XY evaluation suites as run_v2_showdown.py.
     suite_a_cache = build_suite_a_cache(args.eval_n, batch_size=16, device=device, base_seed=10000)
     suite_b_cache = build_suite_b_cache(args.eval_n, batch_size=16, device=device, base_seed=20000)
     suite_c_cache = build_suite_c_cache(args.eval_n, batch_size=16, device=device, base_seed=30000)
@@ -635,7 +600,7 @@ def main() -> None:
     md_suites = sample_matched_displacement_suites(n_episodes=args.eval_n, batch_size=16, seed=61000, device=device)
     long200_batches = sample_long_multishift_batches(T=200, n_episodes=args.eval_n, batch_size=8, seed=51200, device=device)
 
-    # --- Control (c): Zero-retraining saved checkpoints on V2 MD + g6 + Collision ---
+    # Control (c): Zero-retraining saved checkpoints on V2 MD + g6 + Collision
     print("\n=== Control (c): Saved Checkpoints on V2 MD + g6 + Collision ===", flush=True)
     control_c_saved: Dict[str, Any] = {}
     for lbl, mname, fmode, ckpt, use_sw in [
@@ -665,7 +630,7 @@ def main() -> None:
         del raw_m, eval_m
         _clear(device)
 
-    # --- Controls (a) & (b): 3-Seed Training & Evaluation ---
+    # Controls (a) & (b): 3-Seed Training & Evaluation
     ctrl_keys = ["M2b_soft_md_aug", "M2b_soft_resgate"]
     per_seed: Dict[str, Dict[str, Any]] = {ck: {} for ck in ctrl_keys}
 

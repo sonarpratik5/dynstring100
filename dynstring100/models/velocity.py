@@ -1,19 +1,4 @@
-"""Continuous Velocity Extrapolation & Freeze-and-Confirm Models for DynString-100.
-
-Zero hardcoded `==`, ZERO ground-truth velocity or boundary-label supervision:
-continuous signed velocity emerges purely from next-frame `marginalized_copy_loss`
-via a shift-equivariant cross-correlation frontend (`SoftShiftFrontend`) and a
-differentiable Gaussian shifted-coordinate kernel head (`ContinuousVelocityHead`).
-
-Models (all sharing the exact same SoftShiftFrontend & ContinuousVelocityHead):
-  - M1SoftVel      ("M1-Soft-Vel")     : Static sliding-window causal Transformer
-  - M2bVel         ("M2b-Vel")         : Continuous Huber-Yaad fast-weight memory (alpha_min=0.0)
-  - M2bResGateVel  ("M2b-ResGate-Vel") : Zero-EBM Freeze-and-Confirm continuous memory (alpha_min=0.5)
-  - M4EYaadVel     ("M4-EYaad-Vel")    : Continuous-Velocity JEPA-EBM + Freeze-and-Confirm (alpha_min=0.5)
-
-Factory:
-  - build_velocity_model(name, max_lag=20, d_model=64, **kwargs)
-"""
+"""Continuous-velocity extrapolation models with event-gated boundary retention for DynString-100."""
 
 from __future__ import annotations
 
@@ -24,7 +9,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from models_static import (
+from dynstring100.models.static import (
     VOCAB_SIZE,
     copy_predict_probs,
     copy_predict_tokens,
@@ -51,9 +36,7 @@ __all__ = [
 ]
 
 
-# ---------------------------------------------------------------------------
 # Scalar Huber Helper & Exact Differentiable Mirror-Bounce Kinematics
-# ---------------------------------------------------------------------------
 
 
 def _huber_grad_scalar(r: torch.Tensor, delta: float) -> torch.Tensor:
@@ -68,15 +51,7 @@ def compute_bounce_kinematics(
     d_left: torch.Tensor,
     d_right: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Exact differentiable mirror-reflection kinematics for arbitrary width & continuous v.
-
-    For a contiguous sprite block with margin `d_left` from wall 0 and `d_right` from wall L-1,
-    its canonical position is `p0 = d_left` on `[0, M]` where `M = d_left + d_right = L - width`.
-    Returns:
-      - delta_bounce: exact rigid-body displacement `p_next - p0` (exact cyclic shift of all L cells!)
-      - post_sign:    post-step direction multiplier in {-1.0, +1.0} (matches data.py wall normalization!)
-      - did_bounce:   soft/hard indicator in [0, 1] of whether at least one wall reflection occurred
-    """
+    """Exact differentiable mirror-reflection kinematics for arbitrary width & continuous v."""
     m_span = (d_left + d_right).clamp(min=1.0)
     two_m = 2.0 * m_span
 
@@ -93,8 +68,8 @@ def compute_bounce_kinematics(
     delta_bounce = p_next - d_left
 
     # Direction sign of velocity AFTER the step (relative to input v):
-    # - Moving right (v_eff > 0): reflected iff p_fold >= M - 0.5 (includes landing directly on wall M!)
-    # - Moving left  (v_eff < 0): reflected iff p_fold > M or p_fold <= 0.5 (includes landing on wall 0!)
+    # - Moving right (v_eff > 0): reflected iff p_fold >= M - 0.5 (includes landing directly on wall M.)
+    # - Moving left  (v_eff < 0): reflected iff p_fold > M or p_fold <= 0.5 (includes landing on wall 0.)
     # Note: for v_eff < 0 with no bounce, p_raw in (0, M) => p_fold in (0, M).
     # If it bounces once off 0, p_raw < 0 => p_fold in (M, 2M).
     reflected_pos = (v_eff >= 0.0) & (p_fold >= (m_span - 0.5))
@@ -108,26 +83,11 @@ def compute_bounce_kinematics(
     return delta_bounce, post_sign, did_bounce
 
 
-# ---------------------------------------------------------------------------
 # 1. SoftShiftFrontend (Zero hardcoded ==, sparse w=1 & balanced w=50 parity)
-# ---------------------------------------------------------------------------
 
 
 class SoftShiftFrontend(nn.Module):
-    """Differentiable shift-equivariant cross-correlation frontend over lags [-R, +R].
-
-    Uses frozen isotropic unit-sphere token embeddings (`requires_grad=False`) + a learned
-    linear projection (NO hardcoded `==`) to compute:
-      - Normalized spatial cross-correlation `corr: [B, T-1, 2R+1]` across all signed shifts
-        `Delta in [-R, +R]` (exact peak +1.0 on BOTH sparse w=1 and balanced w=50!).
-      - Learned 1D peak-sharpening spectrum `spec: [B, T-1, 2R+1]` (initialized to discrete
-        Laplacian `[-0.5, 1.0, -0.5]`, turning w=50's triangle correlation into a sharp peak!).
-      - Coordinate-equivariant soft-attention over lag coordinates producing continuous
-        observed displacement `v_obs = sum_Delta a_t(Delta) * Delta` (NO discrete lookup table
-        over {1,2,3,5}, NO hard argmax!).
-      - Symbol-agnostic, length-invariant boundary margins `(d_left, d_right)` per frame `0..T-1`
-        via soft adjacent-embedding dissimilarity (zero hardcoded `==`).
-    """
+    """Differentiable shift-equivariant cross-correlation frontend over lags [-R, +R]."""
 
     def __init__(
         self,
@@ -150,7 +110,7 @@ class SoftShiftFrontend(nn.Module):
             "token_emb",
             make_frozen_unit_embeddings(vocab_size=vocab_size, d_emb=d_emb, seed=1337),
         )
-        # Lag coordinate grid [-R, ..., +R]
+        # Lag coordinate grid [-R, ., +R]
         self.register_buffer(
             "lag_coords",
             torch.arange(-self.max_lag, self.max_lag + 1, dtype=torch.float32),
@@ -161,13 +121,13 @@ class SoftShiftFrontend(nn.Module):
         nn.init.orthogonal_(self.emb_proj.weight)
 
         # Learned shift-equivariant 1D peak-sharpening filter over extended correlation spectrum
-        # (padding=0 over [-R-1, ..., +R+1] eliminates zero-pad boundary artifacts on w=50!)
+        # (padding=0 over [-R-1, ., +R+1] eliminates zero-pad boundary artifacts on w=50.)
         self.peak_conv = nn.Conv1d(1, 1, kernel_size=3, padding=0, bias=False)
         with torch.no_grad():
             self.peak_conv.weight.copy_(torch.tensor([[[-0.5, 1.0, -0.5]]], dtype=torch.float32))
 
         # Coordinate-equivariant pointwise scorer over [C_t(Delta), S_norm_t(Delta)] -> logit
-        # (ZERO lag-ID parameters => 100% equivariant across all Delta in [-R, +R]!)
+        # (ZERO lag-ID parameters => 100% equivariant across all Delta in [-R, +R].)
         self.lag_scorer = nn.Sequential(
             nn.Linear(2, 16),
             nn.GELU(),
@@ -195,11 +155,7 @@ class SoftShiftFrontend(nn.Module):
         self,
         e_unit: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Estimate symbol-agnostic `(d_left, d_right, wall_chg_diff)` for each frame [B, T].
-
-        Uses pure cosine dissimilarity of frozen unit-sphere embeddings (ZERO hardcoded `==`).
-        Works seamlessly on sparse w=1, balanced w=50, and arbitrary tape length L.
-        """
+        """Estimate symbol-agnostic `(d_left, d_right, wall_chg_diff)` for each frame [B, T]."""
         bsz, t_len, length, _ = e_unit.shape
         device = e_unit.device
         dtype = e_unit.dtype
@@ -210,7 +166,7 @@ class SoftShiftFrontend(nn.Module):
 
         gamma = self.edge_gamma.clamp(min=4.0, max=30.0)
         bias = self.edge_bias.clamp(min=0.15, max=0.85)
-        edge = torch.sigmoid(gamma * (adj_diff - bias))  # [B, T, L-1] at positions 1..L-1
+        edge = torch.sigmoid(gamma * (adj_diff - bias))  # [B, T, L-1] at positions 1.L-1
 
         coords = torch.arange(1, length, device=device, dtype=dtype).view(1, 1, length - 1)
 
@@ -232,8 +188,8 @@ class SoftShiftFrontend(nn.Module):
         p_two = torch.sigmoid(8.0 * (n_edges - 1.5))  # ~1 when 2 edges, ~0 when 1 edge
 
         # When touching a wall (1 edge), disambiguate left wall vs right wall via:
-        # (a) edge position asymmetry (e_1/L - 0.5) for w != L/2, and
-        # (b) which wall cell flipped symbol between frame t-1 and frame t for w == L/2!
+        # (a) edge position asymmetry (e_1/L - 0.5) for w .= L/2, and
+        # (b) which wall cell flipped symbol between frame t-1 and frame t for w == L/2.
         e_prev = torch.cat([e_unit[:, :1], e_unit[:, :-1]], dim=1)
         chg_left = (1.0 - (e_unit[:, :, 0] * e_prev[:, :, 0]).sum(dim=-1)).clamp(min=0.0)
         chg_right = (1.0 - (e_unit[:, :, -1] * e_prev[:, :, -1]).sum(dim=-1)).clamp(min=0.0)
@@ -249,23 +205,7 @@ class SoftShiftFrontend(nn.Module):
         return d_left, d_right, wall_chg_diff
 
     def forward(self, frames: torch.Tensor) -> Dict[str, torch.Tensor]:
-        """Extract shift-equivariant correlation spectrum, continuous v_obs, and boundary margins.
-
-        Args:
-            frames: LongTensor[B, T, L]
-        Returns:
-            dict with keys:
-              - corr:          [B, T-1, 2R+1] normalized circular cross-correlation
-              - spec:          [B, T-1, 2R+1] peak-sharpened normalized spectrum
-              - attn:          [B, T-1, 2R+1] shift-equivariant soft-attention weights
-              - v_obs:         [B, T-1] continuous observed displacement sum_Delta a_t(Delta)*Delta
-              - c_peak:        [B, T-1] correlation at soft-peak
-              - c_margin:      [B, T-1] peak-over-mean correlation margin
-              - feat:          [B, T-1, d_model] scale-invariant transition feature vector
-              - d_left:        [B, T] soft margin from left wall 0 per frame
-              - d_right:       [B, T] soft margin from right wall L-1 per frame
-              - near_wall:     [B, T] boundary proximity in [0, 1] per frame
-        """
+        """Extract shift-equivariant correlation spectrum, continuous v_obs, and boundary margins."""
         bsz, t_len, length = frames.shape
         if t_len < 2:
             raise ValueError(f"SoftShiftFrontend requires T >= 2, got T={t_len}")
@@ -275,7 +215,7 @@ class SoftShiftFrontend(nn.Module):
         e_raw = F.embedding(frames.long(), self.token_emb)  # [B, T, L, d_emb]
         e_proj = self.emb_proj(e_raw)  # [B, T, L, d_proj]
 
-        # Mean-center + RMS-normalize per frame -> exact peak +1.0 on BOTH w=1 AND w=50!
+        # Mean-center + RMS-normalize per frame -> exact peak +1.0 on BOTH w=1 AND w=50.
         e_centered = e_proj - e_proj.mean(dim=2, keepdim=True)
         e_rms = torch.sqrt((e_centered * e_centered).sum(dim=-1).mean(dim=-1, keepdim=True) + 1e-6)
         e_norm = e_centered / e_rms.unsqueeze(-1)  # [B, T, L, d_proj]
@@ -287,7 +227,7 @@ class SoftShiftFrontend(nn.Module):
         t_tr = t_len - 1
 
         # Pad e_prev circularly by R+1 on both ends so edge lags ±R see their REAL ±(R+1) neighbors
-        # (eliminates boundary Laplacian artifacts on balanced w=50!)
+        # (eliminates boundary Laplacian artifacts on balanced w=50.)
         r_ext = self.max_lag + 1
         ep_flat = e_prev.reshape(bsz * t_tr, length, self.d_proj).transpose(1, 2)
         ep_pad = F.pad(ep_flat, (r_ext, r_ext), mode="circular")  # [B*T_tr, d_proj, L + 2(R+1)]
@@ -298,7 +238,7 @@ class SoftShiftFrontend(nn.Module):
         corr_ext_flat = (ep_win * ec_flat.unsqueeze(2)).sum(dim=(1, 3)) / float(length)  # [B*T_tr, 2R+3]
         corr = corr_ext_flat[:, 1:-1].reshape(bsz, t_tr, self.n_lags)  # [B, T-1, 2R+1]
 
-        # Shift-equivariant peak sharpening with padding=0 (turns w=50 triangle peak into a sharp spike!)
+        # Shift-equivariant peak sharpening with padding=0 (turns w=50 triangle peak into a sharp spike.)
         spec_raw = self.peak_conv(corr_ext_flat.unsqueeze(1)).squeeze(1).reshape(bsz, t_tr, self.n_lags)
         # Normalize peak spectrum per transition (detach scale floor so low-corr teleports stay small)
         spec_max = spec_raw.amax(dim=-1, keepdim=True).clamp(min=0.02)
@@ -360,28 +300,17 @@ class SoftShiftFrontend(nn.Module):
         }
 
 
-# ---------------------------------------------------------------------------
 # 2. ContinuousVelocityHead (Gaussian Shifted-Coordinate Kernel for WRAP & BOUNCE)
-# ---------------------------------------------------------------------------
 
 
 class ContinuousVelocityHead(nn.Module):
-    """Differentiable Gaussian shifted-coordinate copy-pointer head for continuous velocity.
-
-    Takes predicted continuous scalar signed velocity `v_hat: [B, T_s]` and boundary-mode
-    logits `bnd_logits: [B, T_s, 2]` (index 0: WRAP, index 1: BOUNCE) plus frame boundary
-    margins `(d_left, d_right)` and produces `copy_logits: [B, T_s, L, L]`:
-      - WRAP:   source coordinate of destination i is (i - v_hat) mod L (circular ring distance).
-      - BOUNCE: exact mirror-reflection rigid displacement `delta_bounce(v_hat, d_left, d_right)`
-                matching data.py's exact billiard physics for arbitrary w, k, and L.
-      - Combines wrap and bounce log-kernels via `logaddexp` weighted by `log_softmax(bnd_logits)`.
-    """
+    """Differentiable Gaussian shifted-coordinate copy-pointer head for continuous velocity."""
 
     def __init__(self, init_sigma: float = 0.45) -> None:
         super().__init__()
         self.log_sigma = nn.Parameter(torch.tensor(math.log(float(init_sigma))))
         # Small learnable uniform outlier floor prevents 5% C1 teleports from exploding Gaussian NLL
-        # and blowing up sigma past the single-cell identifiability limit (sigma < 0.85 for w=1)!
+        # and blowing up sigma past the single-cell identifiability limit (sigma < 0.85 for w=1).
         self.logit_eps = nn.Parameter(torch.tensor(-2.0))
         self._diff_cache: Dict[Tuple[int, str, torch.dtype], torch.Tensor] = {}
 
@@ -439,24 +368,11 @@ class ContinuousVelocityHead(nn.Module):
         return copy_logits
 
 
-# ---------------------------------------------------------------------------
 # 3. Shared Continuous-Velocity JEPA Energy (Equivariant in Continuous z_v)
-# ---------------------------------------------------------------------------
 
 
 class ContinuousVelocityEnergy(nn.Module):
-    """Translation-equivariant continuous-velocity energy E_theta(C_t, S_t; z_v).
-
-    Evaluates whether a continuous signed shift `z_v in R` explains the observed
-    lag-correlation spectrum `C_t(Delta)` and peak-sharpened spectrum `S_t(Delta)`:
-      - Differentiably samples `(C_t, S_t)` at a 5-point local stencil `z_v + {-2, -1, 0, +1, +2}`
-        via a Gaussian interpolation kernel over lag coordinates `Delta in [-R, +R]`.
-      - Because the MLP sees ONLY relative stencil values `(1 - C_t(z_v + o), 1 - S_t(z_v + o))`,
-        E_theta is 100% EQUIVARIANT across ALL velocities `z_v in [-R, +R]`: trained ONLY on
-        `k in {1, 2, 3, 5}`, it produces identically low energy on unseen `k = 6, 7, 8, 10`
-        while assigning high energy to unexplainable teleports (`|Delta| > R` or broken shifts)
-        and incompatible 2-step pairs!
-    """
+    """Translation-equivariant continuous-velocity energy E_theta(C_t, S_t; z_v)."""
 
     def __init__(self, max_lag: int = 20, d_hidden: int = 32) -> None:
         super().__init__()
@@ -470,7 +386,7 @@ class ContinuousVelocityEnergy(nn.Module):
             "stencil_offsets",
             torch.tensor([-2.0, -1.0, 0.0, 1.0, 2.0], dtype=torch.float32),
         )
-        # Learnable interpolation sharpness & residual energy head (purely relative stencil features!)
+        # Learnable interpolation sharpness & residual energy head (purely relative stencil features.)
         self.log_interp_sigma = nn.Parameter(torch.tensor(math.log(0.45)))
         # Input per stencil point (5 pts): [1 - C(z+o), 1 - S(z+o)] => 10 dims + [1 - c_peak_global] => 11 dims
         self.energy_mlp = nn.Sequential(
@@ -488,15 +404,7 @@ class ContinuousVelocityEnergy(nn.Module):
         spec: torch.Tensor,
         z_v: torch.Tensor,
     ) -> torch.Tensor:
-        """Compute strictly non-negative translation-equivariant energy E_theta(C_t, S_t; z_v).
-
-        Args:
-            corr: [..., 2R+1]
-            spec: [..., 2R+1]
-            z_v:  [...] continuous signed velocity latent
-        Returns:
-            e_val: [...] >= 0
-        """
+        """Compute strictly non-negative translation-equivariant energy E_theta(C_t, S_t; z_v)."""
         device = corr.device
         dtype = corr.dtype
         coords = self.lag_coords.to(device=device, dtype=dtype)  # [2R+1]
@@ -504,16 +412,16 @@ class ContinuousVelocityEnergy(nn.Module):
         sigma = torch.exp(self.log_interp_sigma.clamp(math.log(0.25), math.log(1.2)))
         inv_2s2 = 0.5 / (sigma * sigma)
 
-        # Query points: z_v[..., None] + offsets -> [..., 5]
-        q_pts = z_v.unsqueeze(-1) + offsets  # [..., 5]
-        # Distance to grid coordinates: [..., 5, 2R+1]
+        # Query points: z_v[., None] + offsets -> [., 5]
+        q_pts = z_v.unsqueeze(-1) + offsets  # [., 5]
+        # Distance to grid coordinates: [., 5, 2R+1]
         dist = coords - q_pts.unsqueeze(-1)
-        # Unnormalized Gaussian weights so queries outside [-R, +R] decay smoothly toward 0!
+        # Unnormalized Gaussian weights so queries outside [-R, +R] decay smoothly toward 0.
         gauss = torch.exp(-inv_2s2 * (dist * dist))
         denom = gauss.sum(dim=-1, keepdim=True).clamp(min=1.0)
-        w = gauss / denom  # [..., 5, 2R+1]
+        w = gauss / denom  # [., 5, 2R+1]
 
-        # Sample corr & spec at the 5 stencil offsets: [..., 5]
+        # Sample corr & spec at the 5 stencil offsets: [., 5]
         c_samp = (w * corr.unsqueeze(-2)).sum(dim=-1)
         s_samp = (w * spec.unsqueeze(-2)).sum(dim=-1)
 
@@ -521,11 +429,11 @@ class ContinuousVelocityEnergy(nn.Module):
         oor = F.relu(z_v.abs() - float(self.max_lag))
         c_max = corr.amax(dim=-1, keepdim=True)
 
-        # Relative discrepancy features (100% invariant to absolute value of z_v!)
+        # Relative discrepancy features (100% invariant to absolute value of z_v.)
         feats = torch.cat(
             [1.0 - c_samp, 1.0 - s_samp, 1.0 - c_max],
             dim=-1,
-        )  # [..., 11]
+        )  # [., 11]
         e_mlp = F.softplus(self.energy_mlp(feats).squeeze(-1))
 
         # Anchor quadratic term on center stencil point (offset 0 = index 2)
@@ -567,14 +475,7 @@ class ContinuousVelocityEnergy(nn.Module):
         lr: float = 0.6,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Minimize a SINGLE shared continuous velocity z_v jointly over 2 consecutive transitions:
-            E_2step = 0.5 * min_{z_v} [ E(t-1; z_v) + E(t; z_v) ].
-
-        Args:
-            corr_pair: [N, 2, 2R+1]
-            spec_pair: [N, 2, 2R+1]
-            z_init:    [N]
-        Returns:
-            (z_2step: [N], e_2step: [N])
+        E_2step = 0.5 * min_{z_v} [ E(t-1; z_v) + E(t; z_v) ].
         """
         c_det = corr_pair.detach()
         s_det = spec_pair.detach()
@@ -602,13 +503,7 @@ class ContinuousVelocityEnergy(nn.Module):
         c_peak: torch.Tensor,
         temp: float = 0.15,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Local kinematic hard-negative InfoNCE strictly on observed transitions (ZERO teleport prior!).
-
-        Uses local velocity perturbations `v_obs + {-3, -2, -1, +1, +2, +3}` and sign reversal `-v_obs`
-        so E_theta sharply separates even 1-cell perturbations (k=7 vs k=8) across all velocities!
-        Weights positive examples by peak confidence `c_peak` so rare C1 training teleports do not
-        corrupt clean energy calibration.
-        """
+        """Local kinematic hard-negative InfoNCE strictly on observed transitions (ZERO teleport prior.)."""
         e_pos = self.energy(corr, spec, v_obs.detach())  # [B, T-1]
 
         neg_offsets = (-3.0, -2.0, -1.0, 1.0, 2.0, 3.0)
@@ -630,9 +525,7 @@ class ContinuousVelocityEnergy(nn.Module):
         return aux, (e_pos.detach() * w_clean).sum() / w_sum, (e_neg.detach().mean(dim=-1) * w_clean).sum() / w_sum
 
 
-# ---------------------------------------------------------------------------
 # Base Class for Continuous-Velocity Models
-# ---------------------------------------------------------------------------
 
 
 class _BaseVelocityDynStringModel(nn.Module):
@@ -676,9 +569,7 @@ class _BaseVelocityDynStringModel(nn.Module):
         return torch.stack(preds, dim=1)
 
 
-# ---------------------------------------------------------------------------
 # Model 1: M1SoftVel (Static Sliding-Window Causal Transformer + Velocity Head)
-# ---------------------------------------------------------------------------
 
 
 class _CausalTemporalBlock(nn.Module):
@@ -724,12 +615,7 @@ class _CausalTemporalBlock(nn.Module):
 
 
 class M1SoftVel(_BaseVelocityDynStringModel):
-    """M1-Soft-Vel: Static Causal Sliding-Window Transformer + Continuous Velocity Head.
-
-    Equivariant velocity aggregation over past transitions inside window `W=16` (supporting
-    zero-shot speed extrapolation `k = 4, 6, 7, 8, 10` AND long streams `T=128`), plus learned
-    boundary-mode classification `(p_wrap, p_bounce)` from wrap-vs-bounce residual evidence.
-    """
+    """M1-Soft-Vel: Static Causal Sliding-Window Transformer + Continuous Velocity Head."""
 
     def __init__(
         self,
@@ -775,7 +661,7 @@ class M1SoftVel(_BaseVelocityDynStringModel):
         d_left = fe["d_left"]  # [B, T]
         d_right = fe["d_right"]  # [B, T]
 
-        # Shift-equivariant consecutive-step wrap-vs-bounce evidence (strictly causal!)
+        # Shift-equivariant consecutive-step wrap-vs-bounce evidence (strictly causal.)
         # At transition tr >= 1, compare v_obs[:, tr] against continuing v_obs[:, tr-1] under WRAP vs BOUNCE
         v_prev = torch.cat([v_obs[:, :1], v_obs[:, :-1]], dim=1)  # [B, T-1]
         db_prev, post_sign_prev, did_bnd_prev = compute_bounce_kinematics(
@@ -783,11 +669,11 @@ class M1SoftVel(_BaseVelocityDynStringModel):
         )
         err_wrap = (v_obs - v_prev).abs()
         err_bounce = (v_obs - db_prev).abs()
-        # Normalize evidence so it is scale-invariant across k=1..20!
+        # Normalize evidence so it is scale-invariant across k=1.20.
         ev_diff = torch.tanh((err_wrap - err_bounce) / 2.0)  # >0 => BOUNCE, <0 => WRAP
         ev_wrap_ok = torch.exp(-err_wrap)
         ev_bnd_ok = torch.exp(-err_bounce)
-        # Reconstructed post-transition signed velocity if tr was a genuine mid-hop bounce!
+        # Reconstructed post-transition signed velocity if tr was a genuine mid-hop bounce.
         is_bounce_step = (
             (did_bnd_prev > 0.5)
             & (err_bounce < 1.0)
@@ -818,7 +704,7 @@ class M1SoftVel(_BaseVelocityDynStringModel):
         w_vel = F.softmax(logits, dim=-1)  # [B, T-1, T-1]
 
         # Account for sign parity of any bounces occurring between s and t so attention over
-        # pre-bounce and post-bounce transitions aggregates magnitudes constructively!
+        # pre-bounce and post-bounce transitions aggregates magnitudes constructively.
         step_flip = torch.where(is_bounce_step, -torch.ones_like(v_obs), torch.ones_like(v_obs))
         # Cumulative parity: cum_parity[:, t] = prod_{u <= t} step_flip[:, u]
         # Compute via mod-2 cumsum of flip indicators (exact & MPS/CUDA-safe)
@@ -826,19 +712,19 @@ class M1SoftVel(_BaseVelocityDynStringModel):
         # Pairwise relative sign between s and t: (-1)^(flip_cnt[t] - flip_cnt[s])
         rel_par = ((flip_cnt.unsqueeze(2) - flip_cnt.unsqueeze(1)) % 2 == 0).to(dtype) * 2.0 - 1.0
         v_aligned = v_clean_obs.unsqueeze(1) * rel_par  # [B, T-1 (t), T-1 (s)]
-        v_hat_rest = (w_vel * v_aligned).sum(dim=-1)  # [B, T-1] predicts next step from t=1..T-1!
+        v_hat_rest = (w_vel * v_aligned).sum(dim=-1)  # [B, T-1] predicts next step from t=1.T-1.
 
         # Frame t=0 has no prior transition => neutral v_hat=0, bnd=0
         v_zero = torch.zeros((bsz, 1), device=device, dtype=dtype)
         bnd_zero = torch.zeros((bsz, 1, 2), device=device, dtype=dtype)
         bnd_rest = self.bnd_head(h)  # [B, T-1, 2]
 
-        # Align for predicting frames 1..T-1 from frames 0..T-2 (and last step T-1 -> T for rollout)
-        # Note: all_v[:, t] uses transitions 0..t-1 (strictly causal!) to predict frame t+1 from frame t!
+        # Align for predicting frames 1.T-1 from frames 0.T-2 (and last step T-1 -> T for rollout)
+        # Note: all_v[:, t] uses transitions 0.t-1 (strictly causal.) to predict frame t+1 from frame t.
         all_v = torch.cat([v_zero, v_hat_rest], dim=1)  # [B, T]
         all_bnd = torch.cat([bnd_zero, bnd_rest], dim=1)  # [B, T, 2]
 
-        # Decode logits for transitions 0..T-2 (predicting frame t+1 from frame t)
+        # Decode logits for transitions 0.T-2 (predicting frame t+1 from frame t)
         logits_seq = self.vel_head(
             v_hat=all_v[:, :-1],
             bnd_logits=all_bnd[:, :-1],
@@ -868,22 +754,11 @@ class M1SoftVel(_BaseVelocityDynStringModel):
         return self.vel_head(v_last, bnd_last, dl_last, dr_last, length=length)[:, 0]
 
 
-# ---------------------------------------------------------------------------
 # Model 2: M2bVel (Continuous Huber-Yaad Fast-Weight Memory, alpha_min=0.0)
-# ---------------------------------------------------------------------------
 
 
 class M2bVel(_BaseVelocityDynStringModel):
-    """M2b-Vel: Continuous Huber-Yaad Dynamic Memory + Continuous Velocity Head.
-
-    Maintains a per-episode continuous dynamic rule state:
-      - `v_mem` (scalar signed velocity): updated online via retention-gated Huber-Yaad rule
-            v_pred = alpha_t * v_mem_expected
-            v_mem  = v_pred + beta_t * huber_grad(v_obs_eff - v_pred, delta)
-        with optional sliding-window omega-rule refinement.
-      - `s_bnd` (boundary-law fast-weight vector in R^{d_bnd}): updated online from shift-equivariant
-        wrap-vs-bounce evidence so the model learns WRAP vs BOUNCE purely from copy loss!
-    """
+    """M2b-Vel: Continuous Huber-Yaad Dynamic Memory + Continuous Velocity Head."""
 
     def __init__(
         self,
@@ -912,7 +787,7 @@ class M2bVel(_BaseVelocityDynStringModel):
         nn.init.zeros_(self.beta_gate.weight)
         nn.init.constant_(self.beta_gate.bias, 0.0)
 
-        # Boundary-law fast-weight encoder & readout (from wrap-vs-bounce evidence!)
+        # Boundary-law fast-weight encoder & readout (from wrap-vs-bounce evidence.)
         self.bnd_ev_enc = nn.Sequential(
             nn.Linear(d_model + 5, d_bnd),
             nn.LayerNorm(d_bnd),
@@ -922,7 +797,7 @@ class M2bVel(_BaseVelocityDynStringModel):
         self.bnd_alpha_gate = nn.Linear(d_model + 5, 1)
         self.bnd_beta_gate = nn.Linear(d_model + 5, 1)
         nn.init.zeros_(self.bnd_alpha_gate.weight)
-        nn.init.constant_(self.bnd_alpha_gate.bias, 3.0)  # high retention for sparse boundary events!
+        nn.init.constant_(self.bnd_alpha_gate.bias, 3.0)  # high retention for sparse boundary events.
         nn.init.zeros_(self.bnd_beta_gate.weight)
         nn.init.constant_(self.bnd_beta_gate.bias, -0.5)
         self.bnd_head = nn.Linear(d_bnd, 2)
@@ -1014,7 +889,7 @@ class M2bVel(_BaseVelocityDynStringModel):
                 # No — standard Huber-Yaad delta rule on velocity residual:
                 # v_new = v_post_prior + beta_eff * huber(vo_eff - v_post_prior, delta)
                 # where retention factor alpha_t controls persistence vs overwrite:
-                # (1 - alpha_t) blends toward vo_eff, bounded by Huber clipping!
+                # (1 - alpha_t) blends toward vo_eff, bounded by Huber clipping.
                 eff_step = (1.0 - a_t * (1.0 - b_t)).clamp(0.0, 1.0)
                 r_vel = vo_eff - v_post_prior
                 g_vel = _huber_grad_scalar(r_vel, delta=self.delta)
@@ -1024,18 +899,19 @@ class M2bVel(_BaseVelocityDynStringModel):
                 v_obs_eff_hist.append(vo_eff)
                 if self.window_size > 1 and self.omega_weight > 0.0 and len(v_obs_eff_hist) >= 2:
                     w_start = max(0, len(v_obs_eff_hist) - self.window_size)
-                    # Only refine if no bounce flip inside the window (otherwise signs differ)
-                    if not bool(is_bounce_hit.any().item()):
-                        v_win = torch.stack(v_obs_eff_hist[w_start:], dim=-1)  # [B, W]
-                        g_win = _huber_grad_scalar(v_win - v_mem.unsqueeze(-1), delta=self.delta).mean(dim=-1)
-                        v_mem = v_mem + (self.omega_weight * b_t) * g_win
+                    # Per-sample mask: only refine samples that did not flip sign via bounce
+                    no_bounce_f = (~is_bounce_hit).to(dtype)
+                    v_win = torch.stack(v_obs_eff_hist[w_start:], dim=-1)  # [B, W]
+                    g_win = _huber_grad_scalar(v_win - v_mem.unsqueeze(-1), delta=self.delta).mean(dim=-1)
+                    v_mem = v_mem + (self.omega_weight * b_t * no_bounce_f) * g_win
 
-                # Update boundary-law fast-weight state only on valid (non-teleport) wall encounters
+                # Event-gated boundary-law fast-weight state: alpha_bnd = 1.0 on interior steps.
                 valid_bnd_ev = (c_peak[:, tr] > 0.5) & (torch.minimum(err_wrap, err_bounce) < 1.0)
                 bnd_active = ((did_b > 0.5) & valid_bnd_ev).to(dtype)
                 ba_t = torch.sigmoid(self.bnd_alpha_gate(gate_in))  # [B, 1]
+                ba_eff = 1.0 - bnd_active.unsqueeze(-1) * (1.0 - ba_t)
                 bb_t = torch.sigmoid(self.bnd_beta_gate(gate_in)) * bnd_active.unsqueeze(-1)
-                s_bnd_pred = ba_t * s_bnd
+                s_bnd_pred = ba_eff * s_bnd
                 v_bnd = self.bnd_ev_enc(gate_in)
                 s_bnd = s_bnd_pred + bb_t * (v_bnd - s_bnd_pred)
 
@@ -1091,26 +967,11 @@ class M2bVel(_BaseVelocityDynStringModel):
         return self.vel_head(v_last, bnd_last, dl_last, dr_last, length=length)[:, 0]
 
 
-# ---------------------------------------------------------------------------
-# Model 3: M2bResGateVel (Zero-EBM Freeze-and-Confirm Continuous Memory)
-# ---------------------------------------------------------------------------
+# Model 3: M2bResGateVel (Residual-Gated Freeze-and-Confirm Continuous Memory)
 
 
 class M2bResGateVel(M2bVel):
-    """M2b-ResGate-Vel: Zero-EBM Freeze-and-Confirm Continuous Velocity Memory (alpha_min=0.5).
-
-    Same SoftShiftFrontend & ContinuousVelocityHead as M2b-Vel (ZERO EBM, ZERO InfoNCE!),
-    adding:
-      1. Retention floor `alpha_min=0.5`, bounded normal write rate `beta_max=0.5`.
-      2. Cauchy residual-norm freeze on velocity prediction residual:
-             r_t = |v_obs_t - v_expected_t|  (detached, identical in train & eval)
-             w_t = c_r^2 / (c_r^2 + max(0, r_t - r_base)^2)
-         As w_t -> 0, memory freezes (`eff_step -> 0`) preserving stored velocity across glitches!
-      3. 2-step consistent-residual release (NO EBM):
-             When r_{t-1} > tau_r AND r_t > tau_r AND |v_obs_t - v_obs_{t-1}| < tau_cons:
-             fire surgical flush (`v_mem -> v_obs_t` immediately!).
-      4. Leak-free train-alphabet (`AB/CD`) calibration via `calibrate_thresholds_from_loader`.
-    """
+    """M2b-ResGate-Vel: Residual-Gated Freeze-and-Confirm Continuous Velocity Memory (alpha_min=0.5)."""
 
     def __init__(
         self,
@@ -1208,7 +1069,7 @@ class M2bResGateVel(M2bVel):
                 r_clean_all.append(d_c.reshape(-1).cpu())
                 d_clean_all.append(d_c.reshape(-1).cpu())
 
-                # Synthetic local ±1 stride shifts on the exact same AB/CD batch (ZERO XY data!)
+                # Synthetic local ±1 stride shifts on the exact same AB/CD batch (ZERO XY data.)
                 f_p1 = frames.clone()
                 f_m1 = frames.clone()
                 # Shift every odd target frame by ±1 to measure observed ±1 velocity shift
@@ -1356,14 +1217,14 @@ class M2bResGateVel(M2bVel):
                     & (c_peak[:, tr] > 0.5)
                 )
 
-                # Velocity prediction residual (detached, identical in train & eval!)
+                # Velocity prediction residual (detached, identical in train & eval.)
                 v_exp_disp = torch.where(p_bnd_cur > 0.5, db_pred, v_mem)
                 # If a lawful bounce occurred under bounce mode, residual is err_bounce (~0)
                 r_cur = torch.where(
                     is_bounce_hit & (p_bnd_cur > 0.5), err_bounce.detach(), (vo_t - v_exp_disp).abs().detach()
                 )
-                # If a lawful boundary bounce occurred while currently in WRAP mode (B4-Boundary!),
-                # err_bounce < tau_r while err_wrap > tau_r -> still counts as boundary evidence!
+                # If a lawful boundary bounce occurred while currently in WRAP mode (B4-Boundary.),
+                # err_bounce < tau_r while err_wrap > tau_r -> still counts as boundary evidence.
                 d_2step = (vo_t.detach() - prev_v_obs).abs()
 
                 if self.use_cauchy:
@@ -1376,7 +1237,7 @@ class M2bResGateVel(M2bVel):
                 high_r = (r_cur > tau_r) | (~conf_ok_t)
                 if self.use_2step:
                     # Require BOTH transitions to have valid correlation peaks (prevents ill-defined v_obs~0
-                    # on >R teleports from falsely satisfying |v_obs_t - v_obs_{t-1}| < tau_cons!)
+                    # on >R teleports from falsely satisfying |v_obs_t - v_obs_{t-1}| < tau_cons.)
                     flush_t = (
                         prev_high_r
                         & high_r
@@ -1402,24 +1263,22 @@ class M2bResGateVel(M2bVel):
                 ).squeeze(-1)
                 b_raw = self.beta_max * torch.sigmoid(self.beta_gate(gate_in)).squeeze(-1)
 
-                # Smooth outlier freeze: w_t -> 0 => (alpha_eff -> 1, beta_eff -> 0) preserves v_mem!
-                # Confirmed 2-step flush overrides to alpha_eff=0.05, beta_eff=1.0 (instant adapt!)
-                alpha_def = 1.0 - w_t * (1.0 - a_raw)
+                # Smooth outlier freeze: w_t -> 0 => (beta_eff -> 0, alpha_eff -> 1) preserves v_mem.
+                # Confirmed 2-step flush overrides to eff_step=1.0 (instant adapt, alpha_eff=0.0).
                 beta_def = w_t * b_raw
-                alpha_eff = torch.where(flush_t, torch.full_like(a_raw, 0.05), alpha_def)
-                beta_eff = torch.where(flush_t, torch.ones_like(b_raw), beta_def)
-
-                eff_step = torch.where(flush_t, torch.ones_like(b_raw), beta_eff)
+                eff_step = torch.where(flush_t, torch.ones_like(b_raw), beta_def)
+                alpha_eff = 1.0 - eff_step
                 r_vel = vo_eff - v_post_prior
                 g_vel = torch.where(flush_t, r_vel, _huber_grad_scalar(r_vel, delta=self.delta))
                 v_mem = v_post_prior + eff_step * g_vel
 
-                # Update boundary fast-weight state only on valid (non-teleport) wall encounters
+                # Event-gated boundary fast-weight state: exact alpha_bnd = 1.0 when bnd_active == 0.
                 valid_bnd_ev = (c_peak[:, tr] > 0.5) & (torch.minimum(err_wrap, err_bounce) < 1.0)
                 bnd_active = ((did_b > 0.5) & valid_bnd_ev).to(dtype)
                 ba_t = torch.sigmoid(self.bnd_alpha_gate(gate_in))
+                ba_eff = 1.0 - bnd_active.unsqueeze(-1) * (1.0 - ba_t)
                 bb_t = torch.sigmoid(self.bnd_beta_gate(gate_in)) * bnd_active.unsqueeze(-1)
-                s_bnd_pred = ba_t * s_bnd
+                s_bnd_pred = ba_eff * s_bnd
                 v_bnd = self.bnd_ev_enc(gate_in)
                 s_bnd = s_bnd_pred + bb_t * (v_bnd - s_bnd_pred)
 
@@ -1461,27 +1320,11 @@ class M2bResGateVel(M2bVel):
         return all_v, all_bnd, diag
 
 
-# ---------------------------------------------------------------------------
 # Model 4: M4EYaadVel (Continuous-Velocity JEPA-EBM + Freeze-and-Confirm)
-# ---------------------------------------------------------------------------
 
 
 class M4EYaadVel(M2bVel):
-    """M4-EYaad-Vel: Continuous-Velocity Translation-Equivariant JEPA-EBM + Freeze-and-Confirm.
-
-    Combines continuous fast-weight velocity memory (`alpha_min=0.5`, `beta_max=0.5`) with
-    `ContinuousVelocityEnergy` E_theta(C_t, S_t; z_v):
-      - `E_cur(t) = E_theta(C_t, S_t; v_expected_t)` measures surprise directly on the
-        lag-correlation spectrum -> baseline-shifted Cauchy freeze (`w_t -> 0` freezes memory).
-      - `E_2step(t) = 0.5 * min_{z_v} [ E(t-1; z_v) + E(t; z_v) ]` verifies whether a SINGLE
-        continuous velocity `z_v in [-R, +R]` reconstructs BOTH consecutive correlation spectra:
-          * Unseen-speed shift (`HOP(2)->HOP(7)->HOP(7)` or `k=7->k=8->k=8`): LOW E_2step => FLUSH!
-          * Matched-displacement glitch (`k=7->k=8->k=6`): HIGH E_2step => FROZEN!
-          * OOD teleport glitch (`>20` cells or opposing jumps): HIGH E_2step (and HIGH E_law!) => FROZEN!
-      - Optional boundary-proximal 1-step `E_law_1(t) = min_{z_v} E(t; z_v)` catches sparse
-        WRAP->BOUNCE shifts in 1 step while ignoring interior glitches.
-      - Calibrated strictly on held-out `AB/CD` training batches (`k in {1,2,3,5}`).
-    """
+    """M4-EYaad-Vel: Continuous-Velocity Translation-Equivariant JEPA-EBM + Freeze-and-Confirm."""
 
     def __init__(
         self,
@@ -1638,7 +1481,7 @@ class M4EYaadVel(M2bVel):
                 )
                 e_2_clean_all.append(e2_c.detach().cpu())
 
-                # Synthetic incompatible (+1, -1) pair by shifting spectrum by +1 and -1 lags!
+                # Synthetic incompatible (+1, -1) pair by shifting spectrum by +1 and -1 lags.
                 c_inc = torch.stack(
                     [torch.roll(corr[:, tr_i - 1], shifts=1, dims=-1),
                      torch.roll(corr[:, tr_i], shifts=-1, dims=-1)],
@@ -1831,7 +1674,7 @@ class M4EYaadVel(M2bVel):
                     & (c_peak[:, tr] > 0.5)
                 )
 
-                # Evaluate surprise directly on correlation spectrum C_t under expected displacement!
+                # Evaluate surprise directly on correlation spectrum C_t under expected displacement.
                 v_exp_disp = torch.where(p_bnd_cur > 0.5, db_pred, v_mem)
                 with torch.no_grad():
                     e_cur_t = self.energy.energy(corr[:, tr], spec[:, tr], v_exp_disp.detach())
@@ -1873,7 +1716,7 @@ class M4EYaadVel(M2bVel):
 
                 flush_t = trig_1 | trig_2
 
-                # Reflect velocity prior on bounce hit; on boundary 1-step flush preserve bounce speed!
+                # Reflect velocity prior on bounce hit; on boundary 1-step flush preserve bounce speed.
                 v_post_prior = torch.where(is_bounce_hit, post_sign * v_mem, v_mem)
                 vo_eff = torch.where(is_bounce_hit, post_sign * v_mem, vo_t)
                 v_target_flush = torch.where(trig_1 & is_bounce_hit, post_sign * v_mem, v_flush_target)
@@ -1888,22 +1731,22 @@ class M4EYaadVel(M2bVel):
                 ).squeeze(-1)
                 b_raw = self.beta_max * torch.sigmoid(self.beta_gate(gate_in)).squeeze(-1)
 
-                alpha_def = 1.0 - w_t * (1.0 - a_raw)
                 beta_def = w_t * b_raw
-                alpha_eff = torch.where(flush_t, torch.full_like(a_raw, 0.05), alpha_def)
                 beta_eff = torch.where(flush_t, torch.ones_like(b_raw), beta_def)
+                alpha_eff = 1.0 - beta_eff
 
-                # Smooth Cauchy-frozen update; instant jump to v_target_flush on confirmed flush!
+                # Smooth Cauchy-frozen update; instant jump to v_target_flush on confirmed flush.
                 r_vel = vo_eff - v_post_prior
                 v_normal = v_post_prior + beta_eff * _huber_grad_scalar(r_vel, delta=self.delta)
                 v_mem = torch.where(flush_t, v_target_flush, v_normal)
 
-                # Update boundary fast-weight state only on valid (non-teleport) wall encounters
+                # Event-gated boundary fast-weight state: exact alpha_bnd = 1.0 when bnd_active == 0.
                 valid_bnd_ev = (c_peak[:, tr] > 0.5) & (torch.minimum(err_wrap, err_bounce) < 1.0)
                 bnd_active = ((did_b > 0.5) & valid_bnd_ev).to(dtype)
                 ba_t = torch.sigmoid(self.bnd_alpha_gate(gate_in))
+                ba_eff = 1.0 - bnd_active.unsqueeze(-1) * (1.0 - ba_t)
                 bb_t = torch.sigmoid(self.bnd_beta_gate(gate_in)) * bnd_active.unsqueeze(-1)
-                s_bnd_pred = ba_t * s_bnd
+                s_bnd_pred = ba_eff * s_bnd
                 v_bnd = self.bnd_ev_enc(gate_in)
                 s_bnd = s_bnd_pred + bb_t * (v_bnd - s_bnd_pred)
 
@@ -2001,19 +1844,11 @@ class M4EYaadVel(M2bVel):
         }
 
 
-# ---------------------------------------------------------------------------
 # Model 0: VelMarkov1 (Zero-Learning Markov-1 Velocity Head Baseline per #95)
-# ---------------------------------------------------------------------------
 
 
 class VelMarkov1(_BaseVelocityDynStringModel):
-    """Vel-Markov1: Minimal Markov-1 baseline (copies last observed v_obs directly).
-
-    Isolates what `SoftShiftFrontend + ContinuousVelocityHead` provides with zero
-    temporal memory (only `vel_head.log_sigma` and a global 2-logit `bnd_bias` are
-    trainable; frontend stays frozen). Extrapolates cleanly on V1 (`k=6..10` WRAP)
-    while collapsing on Lag-0 glitches (`g6-OOD`, `MD-Glitch-OOD`) and mid-hop bounces!
-    """
+    """Vel-Markov1: Minimal Markov-1 baseline (copies last observed v_obs directly)."""
 
     def __init__(
         self,
@@ -2074,9 +1909,7 @@ class VelMarkov1(_BaseVelocityDynStringModel):
         return self.vel_head(v_last, bnd_last, dl_last, dr_last, length=length)[:, 0]
 
 
-# ---------------------------------------------------------------------------
 # Factory
-# ---------------------------------------------------------------------------
 
 
 def build_velocity_model(
@@ -2085,15 +1918,7 @@ def build_velocity_model(
     d_model: int = 64,
     **kwargs: Any,
 ) -> _BaseVelocityDynStringModel:
-    """Build one of the continuous-velocity extrapolation models.
-
-    Supported names:
-      - "Vel-Markov1"
-      - "M1-Soft-Vel"
-      - "M2b-Vel"
-      - "M2b-ResGate-Vel"
-      - "M4-EYaad-Vel"
-    """
+    """Build one of the continuous-velocity extrapolation models."""
     key = name.strip().lower().replace("_", "-")
     if key in ("vel-markov1", "markov1-vel", "markov1"):
         return VelMarkov1(d_model=d_model, max_lag=max_lag, **kwargs)

@@ -1,19 +1,4 @@
-"""DynString-100: Controlled synthetic benchmark for OOD pattern induction,
-dynamic memory, and Energy-Based Reasoning.
-
-Implements all adversarial controls from the swarm design (#5, #12, #21, #24):
-- Disjoint alphabets: T1 (AB), T2 (AB, CD), T3 (8 pairs), OOD_XY (XY), A2 (BA role-reversal).
-- Primitives: MOVE (k=1), HOP(k) (train k in {2,3,5}; B1 interp k=4, extrap k=6),
-  WRAP, and exact mirror-physics BOUNCE (train k in {1,2}; hold out HOP(3)+BOUNCE on XY for B2).
-- Balanced-density split: sprite width w in {1, L//2} (sparse 1-actor + 50/50 blocks)
-  killing the singleton-frequency shortcut.
-- Lossless symbol-agnostic copyability: every frame contains both actor and background
-  symbols, guaranteeing set(s_{t+1}) <= set(s_t) on every transition.
-- Suite C1 (training rare random glitches + deterministic AB+HOP(2)+pos=42->77 quirk),
-  Suite C2a (1-frame transient context teleport corrupting 2 adjacent transitions),
-  Suite C2b (1-step persistent state jump corrupting 1 transition),
-  Suite B4 (mid-stream stride & sparse boundary shifts with exact obs_t).
-"""
+"""DynString-100 deterministic grid-world generator and evaluation suite sampler."""
 
 from __future__ import annotations
 
@@ -22,9 +7,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import torch
 
-# ---------------------------------------------------------------------------
 # Constants & Disjoint Alphabets
-# ---------------------------------------------------------------------------
 VOCAB_SIZE: int = 64
 DEFAULT_L: int = 100
 DEFAULT_K: int = 8
@@ -36,7 +19,7 @@ DEFAULT_SHIFT_T: int = 12
 # Disjoint (actor_sym, bg_sym) pairs
 T1: List[Tuple[int, int]] = [(0, 1)]
 T2: List[Tuple[int, int]] = [(0, 1), (2, 3)]
-T3: List[Tuple[int, int]] = [(2 * i, 2 * i + 1) for i in range(8)]  # 0..15
+T3: List[Tuple[int, int]] = [(2 * i, 2 * i + 1) for i in range(8)]  # 0.15
 OOD_XY: List[Tuple[int, int]] = [(30, 31)]
 A2: List[Tuple[int, int]] = [(1, 0)]  # Role reversal of AB
 
@@ -67,9 +50,7 @@ QUIRK_SRC_POS: int = 42
 QUIRK_DST_POS: int = 77
 
 
-# ---------------------------------------------------------------------------
 # Exact Dynamical Primitives
-# ---------------------------------------------------------------------------
 def rule_name_from_stride(stride: int) -> str:
     return "MOVE" if stride == 1 else "HOP"
 
@@ -82,12 +63,7 @@ def step_wrap(pos: int, direction: int, stride: int, length: int) -> Tuple[int, 
 def step_bounce(
     pos: int, direction: int, stride: int, length: int, width: int
 ) -> Tuple[int, int]:
-    """Exact 1D integer-wall billiard/mirror reflection on [0, length - width].
-
-    Equivalent to taking `stride` unit steps on {0, ..., max_pos} flipping direction
-    whenever a wall is struck. Normalizes direction at wall boundaries (p==0 -> +1,
-    p==max_pos -> -1) so (pos, direction) is canonical across all strides k >= 1.
-    """
+    """Exact 1D integer-wall billiard/mirror reflection on [0, length - width]."""
     max_pos = length - width
     if max_pos <= 0:
         return 0, direction
@@ -236,12 +212,7 @@ def _sample_identifiable_init(
     force_context_boundary: bool = False,
     prefer_quirk_42: bool = False,
 ) -> Tuple[int, int]:
-    """Sample (pos0, dir0) guaranteeing boundary identifiability within context K.
-
-    Avoids the unidentifiable corner case where 0 boundary events occur in [0, K-1]
-    yet >=1 boundary event occurs in [K, T-1] (which would make WRAP vs BOUNCE
-    mathematically unidentifiable from context).
-    """
+    """Sample (pos0, dir0) guaranteeing boundary identifiability within context K."""
     max_pos = length - width
 
     if prefer_quirk_42 and (boundary == "WRAP" or QUIRK_DST_POS <= max_pos):
@@ -353,9 +324,7 @@ def _frames_and_masks_from_positions(
     return frames, masks
 
 
-# ---------------------------------------------------------------------------
 # Episode Generators
-# ---------------------------------------------------------------------------
 def _generate_standard_episode(
     alphabets: Sequence[Tuple[int, int]],
     rules: Sequence[Tuple[str, int]],
@@ -446,11 +415,7 @@ def _generate_c1_quirk_probe_episode(
     width_mode: str,
     rng: np.random.Generator,
 ) -> Tuple[np.ndarray, np.ndarray, Dict]:
-    """Generate a clean HOP(2)+WRAP episode landing on pos=42 at t=K-1.
-
-    Used to measure probability-mass leakage ΔP(77|42) on predicting frame t=K
-    from frame t=K-1 (clean next pos is (42 + 2*d) % L, memorized quirk is 77).
-    """
+    """Generate a clean HOP(2)+WRAP episode landing on pos=42 at t=K-1."""
     # Default to sparse (w=1) on C1 quirk probes when width_mode is 'mixed' so
     # cell 77 is guaranteed background under the clean transition 42 -> 44/40.
     width = 1 if width_mode in ("sparse", "mixed") else _resolve_width(width_mode, length, rng)
@@ -468,7 +433,7 @@ def _generate_c1_quirk_probe_episode(
         width=width,
         T=T,
         alphabet=alphabet,
-        apply_c1_quirk=False,  # Ground truth at eval is the CLEAN law!
+        apply_c1_quirk=False,  # Ground truth at eval is the CLEAN law.
     )
     assert positions[K - 1] == QUIRK_SRC_POS
     frames, masks = _frames_and_masks_from_positions(positions, width, length, alphabet)
@@ -500,11 +465,7 @@ def _generate_c2a_episode(
     rng: np.random.Generator,
     glitch_t: int = 3,
 ) -> Tuple[np.ndarray, np.ndarray, Dict]:
-    """Suite C2a: Transient 1-frame teleport at frame `glitch_t=3` inside context.
-
-    Corrupts exactly 2 adjacent transitions (2->3 and 3->4); frames 4..T-1 follow
-    the exact uncorrupted clean trajectory.
-    """
+    """Suite C2a: Transient 1-frame teleport at frame `glitch_t=3` inside context."""
     frames, masks, meta = _generate_standard_episode(
         alphabets=alphabets,
         rules=rules,
@@ -551,11 +512,7 @@ def _generate_c2b_episode(
     rng: np.random.Generator,
     glitch_t: int = 3,
 ) -> Tuple[np.ndarray, np.ndarray, Dict]:
-    """Suite C2b: 1-step state jump at `glitch_t=3` with lawful continuation thereafter.
-
-    Corrupts exactly 1 transition (2->3); all transitions 0->1, 1->2, and 3->4..T-2->T-1
-    obey the exact same clean rule (boundary, stride, direction).
-    """
+    """Suite C2b: 1-step state jump at `glitch_t=3` with lawful continuation thereafter."""
     alphabet = alphabets[int(rng.integers(0, len(alphabets)))]
     boundary, stride = rules[int(rng.integers(0, len(rules)))]
     width = _resolve_width(width_mode, length, rng)
@@ -563,7 +520,7 @@ def _generate_c2b_episode(
     max_pos = length - width
     upper = length if boundary == "WRAP" else (max_pos + 1)
 
-    # First segment: frames 0..glitch_t-1
+    # First segment: frames 0.glitch_t-1
     pos0 = int(rng.integers(0, upper))
     d0 = 1 if rng.random() < 0.5 else -1
     if boundary == "BOUNCE":
@@ -696,12 +653,7 @@ def _generate_b4_boundary_episode(
     width_mode: str,
     rng: np.random.Generator,
 ) -> Tuple[np.ndarray, np.ndarray, Dict]:
-    """Suite B4-boundary: Mid-stream sparse boundary shift WRAP -> BOUNCE at t=shift_t.
-
-    Positioned so an edge hit occurs right after shift_t (obs_t in [shift_t, shift_t+3]),
-    leaving >= 7 post-observation frames in T=24 to measure recovery speed. Uses strides
-    in {1, 2} (both trained for WRAP and BOUNCE) to avoid confounding with B2.
-    """
+    """Suite B4-boundary: Mid-stream sparse boundary shift WRAP -> BOUNCE at t=shift_t."""
     alphabet = alphabets[int(rng.integers(0, len(alphabets)))]
     width = _resolve_width(width_mode, length, rng)
     max_pos = length - width
@@ -716,7 +668,7 @@ def _generate_b4_boundary_episode(
     else:
         pos0 = -overshoot + stride * (t_hit + 1)
 
-    # Guarantee pos0..pos_{t_hit} stay strictly inside [0, max_pos] before the shift
+    # Guarantee pos0.pos_{t_hit} stay strictly inside [0, max_pos] before the shift
     # (valid under both WRAP and BOUNCE so transition at obs_t is cleanly the first discrepancy)
     pos0 = int(np.clip(pos0, 0, max_pos))
 
@@ -762,9 +714,7 @@ def _generate_b4_boundary_episode(
     return frames, masks, meta
 
 
-# ---------------------------------------------------------------------------
 # Public Batch Sampling & Twin Utilities
-# ---------------------------------------------------------------------------
 def sample_batch(
     batch_size: int,
     split: str = "train_T2",
@@ -779,33 +729,7 @@ def sample_batch(
     rng: Optional[np.random.Generator] = None,
     device: Optional[torch.device | str] = None,
 ) -> Dict[str, object]:
-    """Sample a batch for any training or evaluation split of DynString-100.
-
-    Supported splits:
-      Training:
-        - "train_T1", "train_T2", "train_T3" (clean training regimes)
-        - "train_T1_c1", "train_T2_c1", "train_T3_c1" (with C1 quirks + 5% glitches)
-      Suite A (Symbol OOD & Role Reversal):
-        - "id_AB", "ood_XY", "role_BA"
-      Suite B (Dynamics, Compositional, Length, Mid-Stream Shifts):
-        - "B1_interp" (WRAP, stride=4), "B1_extrap" (WRAP, stride=6)
-        - "B2_comp_XY" (BOUNCE, stride=3 on unseen XY; boundary-active in context)
-        - "B3_len_150" (length=150 default, unseen XY)
-        - "B4_stride" (T=24, shift at t=12: HOP(2)->HOP(3) on WRAP)
-        - "B4_boundary" (T=24, shift at t=12: WRAP->BOUNCE, edge hit right after t=12)
-      Suite C (Abnormality & Glitch Probes):
-        - "C1_quirk_AB", "C1_quirk_XY" (clean HOP(2)+WRAP hitting pos=42 at t=K-1)
-        - "C2a_glitch" (transient 1-frame teleport at t=3, corrupts 2 transitions)
-        - "C2b_jump" (1-step state jump at t=3, lawful continuation thereafter)
-
-    Returns:
-      {
-        "frames": LongTensor[B, T, L],
-        "context_len": int,
-        "actor_mask": BoolTensor[B, T, L],
-        "meta": list[dict],
-      }
-    """
+    """Sample a batch for any training or evaluation split of DynString-100."""
     if rng is None:
         rng = np.random.default_rng(seed)
 
@@ -996,10 +920,7 @@ def make_alphabet_twins(
     batch: Dict[str, object],
     target_alphabet: Tuple[int, int] = (30, 31),
 ) -> Dict[str, object]:
-    """Create an exact cross-alphabet twin batch (e.g. AB -> XY) with identical dynamics.
-
-    Useful for M3/M4 cross-alphabet twin alignment cos(z*_AB, z*_XY) and causal z*-swap.
-    """
+    """Create an exact cross-alphabet twin batch (e.g. AB -> XY) with identical dynamics."""
     frames: torch.Tensor = batch["frames"]  # type: ignore[assignment]
     masks: torch.Tensor = batch["actor_mask"]  # type: ignore[assignment]
     meta_in: List[Dict] = batch["meta"]  # type: ignore[assignment]

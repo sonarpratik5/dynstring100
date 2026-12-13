@@ -1,4 +1,4 @@
-"""Unit & invariant tests for DynString-100 data generator."""
+"""Unit tests for DynString-100 data generation, bounce physics, and split isolation."""
 
 from __future__ import annotations
 
@@ -6,8 +6,8 @@ import numpy as np
 import pytest
 import torch
 
-import data
-from data import (
+import dynstring100.data as data
+from dynstring100.data import (
     A2,
     OOD_XY,
     QUIRK_ALPHABET,
@@ -49,7 +49,7 @@ ALL_SPLITS = [
 
 
 def _unit_billiard_step(pos: int, d: int, stride: int, length: int, width: int):
-    """Reference 1-unit-at-a-time specular billiard oracle on {0, ..., length - width}."""
+    """Reference 1-unit-at-a-time specular billiard oracle on {0, ., length - width}."""
     max_pos = length - width
     p = pos
     cur_d = d
@@ -247,7 +247,7 @@ def test_c2b_corrupts_exactly_one_transition():
         p_clean_g, _ = step_state(p, d, stride, boundary, length, width)
         assert positions[gt] != p_clean_g
 
-        # Post-jump transitions gt -> gt+1 .. T-1 are ALL lawful under same (boundary, stride)
+        # Post-jump transitions gt -> gt+1 . T-1 are ALL lawful under same (boundary, stride)
         # Direction after jump is d (or normalized at wall for BOUNCE)
         d_post = d
         if boundary == "BOUNCE":
@@ -291,7 +291,7 @@ def test_b4_stride_and_boundary_exact_obs_t():
         width = m["width"]
         alpha = m["alphabet"]
 
-        # Simulate counterfactual old WRAP trajectory from t=0..23
+        # Simulate counterfactual old WRAP trajectory from t=0.23
         old_pos = [pos[0]]
         p_old = pos[0]
         for _ in range(23):

@@ -1,25 +1,4 @@
-"""Dynamic Memory, COMET JEPA-EBM, and Hybrid E-Yaad models for DynString-100.
-
-Reuses the exact AdjacentRelationalFrontend, CopyPointerHead, marginalized_copy_loss,
-copy_predict_probs, and copy_predict_tokens from models_static.py for confound-free
-Bitter-Lesson parity across both frontend_mode="hard" and frontend_mode="soft".
-
-Models:
-- M2aGatedDeltaNet: Algebraically corrected Gated DeltaNet (Yang et al., ICLR 2025)
-- M2bHuberYaad: Huber-clipped MIRAS/Yaad + sliding-window omega-rule refinement
-  (tunable `delta`, `alpha_scale` for C2-vs-B4 Pareto frontier sweeps)
-- M3CometJEPAEBM: COMET-factored 2-slot spatially local JEPA-EBM with EMA target,
-  VICReg + 3-tier self-supervised IRED InfoNCE, residual-norm Barron GNC inference
-  (Charbonnier -> Cauchy), optional pointer-space top-B energy reranking, and
-  `n_inf_steps=0` M3-Amort ablation.
-- M4EYaadHybrid: Dual-criterion energy-gated fast weights combining Cauchy-IRLS
-  Huber-Yaad memory with COMET (E_cur, E_law) + gradient alignment fast-flush
-  (tunable `tau_cur`, `tau_law`, `c_scale` for C2-vs-B4 Pareto sweeps).
-
-Factory:
-- build_dynamic_model(name, frontend_mode="hard", d_model=96, **kwargs)
-  supporting ["M2a", "M2b", "M3", "M3-Amort", "M4-EYaad"].
-"""
+"""Fast-weight dynamic memory models (DeltaNet, Huber-Yaad, ResGate, and JEPA-EBM) for DynString-100."""
 
 from __future__ import annotations
 
@@ -31,7 +10,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from models_static import (
+from dynstring100.models.static import (
     VOCAB_SIZE,
     AdjacentRelationalFrontend,
     CopyPointerHead,
@@ -66,16 +45,11 @@ __all__ = [
 ]
 
 
-# ---------------------------------------------------------------------------
 # Mathematical Utilities (MPS-safe pure PyTorch)
-# ---------------------------------------------------------------------------
 
 
 def huber_grad(r: torch.Tensor, delta: float, eps: float = 1e-8) -> torch.Tensor:
-    """Exact gradient of the vector Huber loss H_delta(||r||_2).
-
-    Returns r when ||r||_2 <= delta and delta * r / ||r||_2 when ||r||_2 > delta.
-    """
+    """Exact gradient of the vector Huber loss H_delta(||r||_2)."""
     if delta <= 0.0:
         return torch.zeros_like(r)
     norm = torch.sqrt((r * r).sum(dim=-1, keepdim=True) + eps)
@@ -84,11 +58,7 @@ def huber_grad(r: torch.Tensor, delta: float, eps: float = 1e-8) -> torch.Tensor
 
 
 def vicreg_loss(x: torch.Tensor, gamma: float = 1.0, cov_weight: float = 0.1) -> torch.Tensor:
-    """VICReg variance + off-diagonal covariance anti-collapse loss (Bardes et al., ICLR 2022).
-
-    Args:
-        x: FloatTensor[..., D]
-    """
+    """VICReg variance + off-diagonal covariance anti-collapse loss (Bardes et al., ICLR 2022)."""
     flat = x.reshape(-1, x.shape[-1]).float()
     n, d = flat.shape
     if n < 4 or d < 2:
@@ -108,14 +78,7 @@ def vicreg_loss(x: torch.Tensor, gamma: float = 1.0, cov_weight: float = 0.1) ->
 
 
 def _masked_median(values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-    """MPS-safe exact median over valid entries along the last dimension.
-
-    Args:
-        values: [N, W]
-        mask: BoolTensor[N, W] (at least 1 True per row)
-    Returns:
-        FloatTensor[N, 1]
-    """
+    """MPS-safe exact median over valid entries along the last dimension."""
     large = torch.full_like(values, 1e9)
     masked = torch.where(mask, values, large)
     sorted_vals, _ = torch.sort(masked, dim=-1)
@@ -128,35 +91,18 @@ def _compute_single_frame_state(
     frontend: AdjacentRelationalFrontend,
     frames: torch.Tensor,
 ) -> torch.Tensor:
-    """Encode each frame independently via the shared AdjacentRelationalFrontend.
-
-    Returns u: [B, T, L, d_model] with ZERO dependence on s_{t-1} (prevents
-    decoder stride-copying shortcuts and ensures strict 2-frame Markov energies).
-    """
+    """Encode each frame independently via the shared AdjacentRelationalFrontend."""
     bsz, t_len, length = frames.shape
     flat = frames.reshape(bsz * t_len, 1, length)
     u_flat = frontend(flat)  # [B*T, 1, L, d_model]
     return u_flat.reshape(bsz, t_len, length, -1)
 
 
-# ---------------------------------------------------------------------------
 # Purely Spatial Conditioned Decoder & Transition Attention Pooler
-# ---------------------------------------------------------------------------
 
 
 class TransitionAttentionPool(nn.Module):
-    """Length- & width-invariant motion-saliency attention pooler over spatial features.
-
-    When optional single-frame reference `h_ref` (`u_single`) is passed, computes
-    spatially-centered transition saliency `||(h - h_ref) - mean_i(h - h_ref)||_2`:
-      - Subtracting `mean_i(h - h_ref)` cancels the uniform `has_prev` shift across all
-        static background cells and static walls (bg_sal drops to ~0.05 on w=1).
-      - On sparse w=1, isolates the exact arriving actor cell >50:1 over the departing
-        BG cell (which lacks displacement features), placing >72% weight on the actor.
-      - On balanced w=50, places top weights cleanly on the exact shifting block edges
-        while remaining smooth enough for learned attention heads `score(hn)` to specialize.
-    Zero hardcoded ==; works identically on hard & soft frontends, sparse & balanced, any L.
-    """
+    """Length- & width-invariant motion-saliency attention pooler over spatial features."""
 
     def __init__(self, d_model: int = 96, d_out: int = 96, n_pool_heads: int = 4) -> None:
         super().__init__()
@@ -265,13 +211,7 @@ class SpatialConditionedBlock(nn.Module):
 
 
 class SpatialConditionedDecoder(nn.Module):
-    """Shared purely spatial predictor + CopyPointerHead for all dynamic/EBM models.
-
-    Takes single-frame state u_t: [B, T_s, L, d_model] and learned conditioning
-    vector cond: [B, T_s, d_cond] (fast-weight memory readout m_t, or M3's
-    [z*, learned energy direction posterior]).
-    Produces copy_logits: [B, T_s, L, L] via the shared CopyPointerHead.
-    """
+    """Shared purely spatial predictor + CopyPointerHead for all dynamic/EBM models."""
 
     def __init__(
         self,
@@ -327,9 +267,7 @@ class SpatialConditionedDecoder(nn.Module):
         return copy_logits, h_dec
 
 
-# ---------------------------------------------------------------------------
 # Base Class for Dynamic / EBM Models
-# ---------------------------------------------------------------------------
 
 
 class _BaseDynamicDynStringModel(nn.Module):
@@ -372,18 +310,11 @@ class _BaseDynamicDynStringModel(nn.Module):
         return torch.stack(preds, dim=1)
 
 
-# ---------------------------------------------------------------------------
 # Model 1: M2aGatedDeltaNet (Algebraically Corrected L2 Fast-Weight Memory)
-# ---------------------------------------------------------------------------
 
 
 class M2aGatedDeltaNet(_BaseDynamicDynStringModel):
-    """M2a: Naive L2 Fast-Weight Dynamic Memory with corrected Gated DeltaNet rule.
-
-    Per-episode fast-weight matrix S_t in R^{d_k x d_v} (reset at t=0), updated online via
-    the algebraically consistent Gated DeltaNet rule (Yang et al., ICLR 2025):
-        S_t = alpha_t * S_{t-1} + beta_t * k_t @ (v_t - (alpha_t * S_{t-1})^T @ k_t)^T
-    """
+    """M2a: Naive L2 Fast-Weight Dynamic Memory with corrected Gated DeltaNet rule."""
 
     def __init__(
         self,
@@ -464,7 +395,7 @@ class M2aGatedDeltaNet(_BaseDynamicDynStringModel):
         # Unit-norm keys guarantee contractive stability: eigenvalues of (I - beta k k^T) in [0, 1]
         k_all = F.normalize(k_base + 0.1 * self.k_res(x_trans), p=2, dim=-1)
 
-        # Scaled values (||v_t||_2 ~ O(1) without sphere projection collapse!) so clean
+        # Scaled values (||v_t||_2 ~ O(1) without sphere projection collapse.) so clean
         # residuals ||r_t||_2 ~ 0.1-0.4 and glitches/shifts ~ 1.0-2.5 for Huber delta sweeps
         v_all = self.v_proj(x_trans) / math.sqrt(float(self.d_v))  # [B, T, d_v]
 
@@ -483,7 +414,7 @@ class M2aGatedDeltaNet(_BaseDynamicDynStringModel):
         alpha_all: torch.Tensor,
         beta_all: torch.Tensor,
     ) -> Tuple[torch.Tensor, Dict[str, Any]]:
-        """Run online corrected Gated DeltaNet scan across t=0..T-1."""
+        """Run online corrected Gated DeltaNet scan across t=0.T-1."""
         bsz, t_len, _ = k_all.shape
         device = k_all.device
         dtype = k_all.dtype
@@ -557,22 +488,11 @@ class M2aGatedDeltaNet(_BaseDynamicDynStringModel):
         return all_logits[:, -1]
 
 
-# ---------------------------------------------------------------------------
 # Model 2: M2bHuberYaad (Robust Huber-Yaad + Sliding-Window Omega-Rule)
-# ---------------------------------------------------------------------------
 
 
 class M2bHuberYaad(M2aGatedDeltaNet):
-    """M2b: Robust Dynamic Memory (MIRAS/Yaad Huber attentional bias + sliding window).
-
-    Same backbone and fast-weight capacity as M2aGatedDeltaNet, replacing L2 delta
-    error with vector Huber-clipped residual `huber_grad(r_t, delta)` plus optional
-    sliding-window omega-rule refinement and tunable retention scaling.
-
-    Public eval-time Pareto sweep attributes:
-        `delta` (float): Huber clipping threshold (tighter -> higher C2, slower B4).
-        `alpha_scale` (float): Multiplier on forget gate alpha_t (lower -> faster B4, lower retention).
-    """
+    """M2b: Robust Dynamic Memory (MIRAS/Yaad Huber attentional bias + sliding window)."""
 
     def __init__(
         self,
@@ -691,23 +611,7 @@ class M2bHuberYaad(M2aGatedDeltaNet):
 
 
 class M2bResGate(M2aGatedDeltaNet):
-    """M2b-ResGate: Zero-EBM Residual-Norm Cauchy Freeze + 2-Step Consistent-Residual Release.
-
-    Apples-to-apples control for M4EYaadV2 testing whether the learned JEPA shared-latent
-    energy is actually needed beyond a simpler residual-norm detector inside fast weights:
-      - Exact same backbone, frontend, TransitionAttentionPool, fast-weight matrix S_t,
-        alpha_min=0.5, beta_max=0.5, and CopyPointerHead as M2b (ZERO energy network,
-        ZERO z, ZERO InfoNCE!).
-      - Residual-Norm Cauchy Freeze:
-            r_t = ||v_t - S_{t-1}^T k_t||_2  (detached; identical in train and eval)
-            w_t = c_r^2 / (c_r^2 + max(0, r_t - r_base)^2)
-            alpha_default = 1 - w_t * (1 - alpha_t),  beta_default = w_t * beta_t
-      - 2-Step Consistent-Residual Release (NO EBM):
-            When r_{t-1} > tau_r AND r_t > tau_r AND ||v_t - v_{t-1}||_2 < tau_cons:
-            fire surgical flush (alpha_eff -> 0.05, beta_eff -> 1.0, unclipped write).
-      - Leak-free train-alphabet calibration via `calibrate_thresholds_from_loader(batches)`
-        using the exact same held-out AB/CD quantile protocol as M4EYaadV2.
-    """
+    """M2b-ResGate: Residual-Norm Cauchy Freeze + 2-Step Consistent-Residual Release."""
 
     def __init__(
         self,
@@ -816,12 +720,7 @@ class M2bResGate(M2aGatedDeltaNet):
         q_clean_r: float = 0.92,
         q_clean_cons: float = 0.90,
     ) -> Dict[str, Any]:
-        """Calibrate (r_base, c_r, tau_r, tau_cons) strictly from held-out train-alphabet batches.
-
-        Exact apples-to-apples mirror of M4EYaadV2.calibrate_thresholds_from_loader:
-        uses clean AB/CD residual & consecutive-value distributions plus synthetic local ±1
-        shifts and (+1, -1) incompatible pairs on the exact same AB/CD batches (ZERO XY data!).
-        """
+        """Calibrate (r_base, c_r, tau_r, tau_cons) strictly from held-out train-alphabet batches."""
         was_training = self.training
         self.eval()
         device = next(self.parameters()).device
@@ -874,7 +773,7 @@ class M2bResGate(M2aGatedDeltaNet):
                 v_mem_seq = torch.stack(v_mem_list, dim=1)  # [B, T-2, d_v] (unit-norm)
                 r_clean_all.append(torch.stack(r_c_list, dim=1).reshape(-1).cpu())
 
-                # Clean consecutive same-rule consistency ||hat(v)_t - hat(v)_{t-1}||_2 for t=2..T-1
+                # Clean consecutive same-rule consistency ||hat(v)_t - hat(v)_{t-1}||_2 for t=2.T-1
                 v_all_n = F.normalize(v_all, p=2, dim=-1, eps=1e-6)
                 d_c = torch.sqrt(((v_all_n[:, 2:] - v_all_n[:, 1:-1]) ** 2).sum(dim=-1) + 1e-8)
                 d_clean_all.append(d_c.reshape(-1).cpu())
@@ -883,7 +782,7 @@ class M2bResGate(M2aGatedDeltaNet):
                 v_p1 = F.normalize(self._encode_shifted_values(frames, shift=1), p=2, dim=-1, eps=1e-6)
                 v_m1 = F.normalize(self._encode_shifted_values(frames, shift=-1), p=2, dim=-1, eps=1e-6)
 
-                # Local ±1 shift residual norms against clean hat(S_{t-1}^T k_t) (t=2..T-1 -> index 1..)
+                # Local ±1 shift residual norms against clean hat(S_{t-1}^T k_t) (t=2.T-1 -> index 1.)
                 r_sh_p1 = torch.sqrt(((v_p1[:, 1:] - v_mem_seq) ** 2).sum(dim=-1) + 1e-8)
                 r_sh_m1 = torch.sqrt(((v_m1[:, 1:] - v_mem_seq) ** 2).sum(dim=-1) + 1e-8)
                 r_shift_all.append(torch.cat([r_sh_p1.reshape(-1), r_sh_m1.reshape(-1)]).cpu())
@@ -1106,25 +1005,11 @@ class M2bResGate(M2aGatedDeltaNet):
         return m_seq, diag
 
 
-# ---------------------------------------------------------------------------
 # Shared COMET-Factored Spatially Local Energy Module (for M3 and M4-EYaad)
-# ---------------------------------------------------------------------------
 
 
 class CometEnergyModule(nn.Module):
-    """COMET-Factored Spatially Local JEPA Energy (M=2 slots, d_z=32, 16 dims/slot).
-
-    Computes strictly 2-frame Markov additive Product-of-Experts energy:
-        E(s_{t-1}, s_t; z) = min_{d in {-1,+1}} 0.5 * sum_{m=1}^M mean_i || P_m(u_{t-1}^{(i)}, z_m, d) - h_bar_t^{(m,i)} ||_2^2
-
-    Taking min over d in {-1, +1} keeps the energy strictly 2-frame Markov
-    (a 1-frame C2a glitch corrupts ONLY 2 transitions, never 3) while letting
-    a single rule latent z=(stride, boundary) explain both pre- and post-bounce
-    directions in BOUNCE episodes.
-
-    All M slots and both directions are fused into single batched matmuls for
-    fast Apple M5 MPS execution during inner GNC gradient descent.
-    """
+    """COMET-Factored Spatially Local JEPA Energy (M=2 slots, d_z=32, 16 dims/slot)."""
 
     def __init__(
         self,
@@ -1154,14 +1039,14 @@ class CometEnergyModule(nn.Module):
         self.in_norm = nn.LayerNorm(d_model + 1)
         self.slot_in_enc = nn.Linear(d_model + 1, n_slots * d_hidden)
 
-        # Per-slot FiLM modulation parameters: z_m [..., M, d_z_slot] -> [..., M, 2*d_hidden]
+        # Per-slot FiLM modulation parameters: z_m [., M, d_z_slot] -> [., M, 2*d_hidden]
         self.film_w = nn.Parameter(
             torch.empty(n_slots, self.d_z_slot, 2 * d_hidden)
         )
         self.film_b = nn.Parameter(torch.zeros(n_slots, 2 * d_hidden))
         nn.init.normal_(self.film_w, mean=0.0, std=1.0 / math.sqrt(float(self.d_z_slot)))
 
-        # Per-slot fused output projection: [..., M, L, d_hidden] -> [..., M, L, d_slot]
+        # Per-slot fused output projection: [., M, L, d_hidden] -> [., M, L, d_slot]
         self.out_w = nn.Parameter(torch.empty(n_slots, d_hidden, d_slot))
         self.out_b = nn.Parameter(torch.zeros(n_slots, d_slot))
         nn.init.normal_(self.out_w, mean=0.0, std=1.0 / math.sqrt(float(d_hidden)))
@@ -1172,32 +1057,26 @@ class CometEnergyModule(nn.Module):
             p_ema.data.mul_(momentum).add_(p_on.data, alpha=1.0 - momentum)
 
     def encode_targets(self, u_bar: torch.Tensor) -> torch.Tensor:
-        """Project EMA target embeddings [..., L, d_model] -> [..., M, L, d_slot] (LayerNormed)."""
+        """Project EMA target embeddings [., L, d_model] -> [., M, L, d_slot] (LayerNormed)."""
         lead = u_bar.shape[:-2]
         length = u_bar.shape[-2]
-        proj = self.ema_target_proj(u_bar)  # [..., L, M * d_slot]
+        proj = self.ema_target_proj(u_bar)  # [., L, M * d_slot]
         proj = proj.reshape(*lead, length, self.n_slots, self.d_slot)
-        proj = proj.movedim(-2, -3)  # [..., M, L, d_slot]
+        proj = proj.movedim(-2, -3)  # [., M, L, d_slot]
         return F.layer_norm(proj, (self.d_slot,))
 
     def precompute_source_features(self, u_prev: torch.Tensor) -> torch.Tensor:
-        """Precompute fused slot features for both directions d in {+1, -1}.
-
-        Args:
-            u_prev: [..., L, d_model]
-        Returns:
-            phi_both: [..., 2, M, L, d_hidden]  (index 0: d=+1, index 1: d=-1)
-        """
+        """Precompute fused slot features for both directions d in {+1, -1}."""
         lead = u_prev.shape[:-2]
         length = u_prev.shape[-2]
         ones = torch.ones_like(u_prev[..., :1])
         u_both = torch.stack(
             [torch.cat([u_prev, ones], dim=-1), torch.cat([u_prev, -ones], dim=-1)],
             dim=-3,
-        )  # [..., 2, L, d_model + 1]
-        h = self.slot_in_enc(self.in_norm(u_both))  # [..., 2, L, M * d_hidden]
+        )  # [., 2, L, d_model + 1]
+        h = self.slot_in_enc(self.in_norm(u_both))  # [., 2, L, M * d_hidden]
         h = h.reshape(*lead, 2, length, self.n_slots, self.d_hidden)
-        return h.movedim(-2, -3)  # [..., 2, M, L, d_hidden]
+        return h.movedim(-2, -3)  # [., 2, M, L, d_hidden]
 
     def energy_from_precomputed_with_dir(
         self,
@@ -1206,39 +1085,29 @@ class CometEnergyModule(nn.Module):
         z: torch.Tensor,
         h_bar_prev: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Compute strictly non-negative COMET energy and per-direction energies [..., 2].
-
-        Args:
-            phi_both: [..., 2, M, L, d_hidden]
-            h_bar_slots: [..., M, L, d_slot]
-            z: [..., d_z]
-            h_bar_prev: Optional [..., M, L, d_slot] previous-frame target slots for
-                pure motion-change saliency ||h_bar_t - h_bar_{t-1}||_2 (cancels static walls & BG).
-        Returns:
-            (e_min: [...], e_dir: [..., 2])
-        """
+        """Compute strictly non-negative COMET energy and per-direction energies [., 2]."""
         lead = phi_both.shape[:-4]
-        z_slots = z.reshape(*lead, self.n_slots, self.d_z_slot)  # [..., M, d_z_slot]
+        z_slots = z.reshape(*lead, self.n_slots, self.d_z_slot)  # [., M, d_z_slot]
 
-        # Batched FiLM across slots: [..., M, 1, d_z_slot] @ [M, d_z_slot, 2*d_h]
+        # Batched FiLM across slots: [., M, 1, d_z_slot] @ [M, d_z_slot, 2*d_h]
         gb = torch.matmul(z_slots.unsqueeze(-2), self.film_w).squeeze(-2) + self.film_b
-        gamma, beta = gb.chunk(2, dim=-1)  # each [..., M, d_hidden]
-        gamma = gamma.unsqueeze(-3).unsqueeze(-2)  # [..., 1, M, 1, d_hidden]
+        gamma, beta = gb.chunk(2, dim=-1)  # each [., M, d_hidden]
+        gamma = gamma.unsqueeze(-3).unsqueeze(-2)  # [., 1, M, 1, d_hidden]
         beta = beta.unsqueeze(-3).unsqueeze(-2)
 
-        act = F.gelu(phi_both * (1.0 + gamma) + beta)  # [..., 2, M, L, d_hidden]
+        act = F.gelu(phi_both * (1.0 + gamma) + beta)  # [., 2, M, L, d_hidden]
         # Fused output matmul over all slots & both directions:
-        # [..., 2, M, L, d_hidden] @ [M, d_hidden, d_slot] -> [..., 2, M, L, d_slot]
+        # [., 2, M, L, d_hidden] @ [M, d_hidden, d_slot] -> [., 2, M, L, d_slot]
         pred = torch.matmul(act, self.out_w) + self.out_b.unsqueeze(-2)
 
-        diff = pred - h_bar_slots.unsqueeze(-4)  # [..., 2, M, L, d_slot]
-        # Normalized per-cell squared error: [..., 2, M, L] (calibrated so e_pos ~ 0.5-1.2, e_neg ~ 2.5-3.5)
+        diff = pred - h_bar_slots.unsqueeze(-4)  # [., 2, M, L, d_slot]
+        # Normalized per-cell squared error: [., 2, M, L] (calibrated so e_pos ~ 0.5-1.2, e_neg ~ 2.5-3.5)
         e_cell = (diff * diff).mean(dim=-1)
         # Transition-change + spatial-deviation saliency on target h_bar_slots (detached):
         # static walls & BG cancel on moving frames, AND zero-motion negatives (s_t == s_{t-1})
-        # still focus cleanly on the actor/edges via 0.15 * sal_dev (no 50x uniform dilution!).
+        # still focus cleanly on the actor/edges via 0.15 * sal_dev (no 50x uniform dilution.).
         hb_dev = h_bar_slots.detach() - h_bar_slots.detach().mean(dim=-2, keepdim=True)
-        sal_dev = torch.sqrt((hb_dev * hb_dev).mean(dim=-1) + 1e-8)  # [..., M, L]
+        sal_dev = torch.sqrt((hb_dev * hb_dev).mean(dim=-1) + 1e-8)  # [., M, L]
         if h_bar_prev is not None:
             hb_chg = h_bar_slots.detach() - h_bar_prev.detach()
             sal_chg = torch.sqrt((hb_chg * hb_chg).mean(dim=-1) + 1e-8)
@@ -1246,15 +1115,15 @@ class CometEnergyModule(nn.Module):
         else:
             hb_sal = sal_dev
         hb_sal_norm = hb_sal / (hb_sal.amax(dim=-1, keepdim=True) + 1e-5)
-        w_cell = F.softmax(8.0 * hb_sal_norm, dim=-1).unsqueeze(-3)  # [..., 1, M, L]
+        w_cell = F.softmax(8.0 * hb_sal_norm, dim=-1).unsqueeze(-3)  # [., 1, M, L]
         # Smooth error-peak saliency catches false-positive predicted actor cells (C-inf for GNC)
-        w_err = F.softmax(3.0 * e_cell.detach(), dim=-1)  # [..., 2, M, L]
+        w_err = F.softmax(3.0 * e_cell.detach(), dim=-1)  # [., 2, M, L]
         e_slot = (
             0.10 * e_cell.mean(dim=-1)
             + 0.70 * (w_cell * e_cell).sum(dim=-1)
             + 0.20 * (w_err * e_cell).sum(dim=-1)
-        )  # [..., 2, M]
-        e_dir = e_slot.sum(dim=-1)  # [..., 2]
+        )  # [., 2, M]
+        e_dir = e_slot.sum(dim=-1)  # [., 2]
         return torch.minimum(e_dir[..., 0], e_dir[..., 1]), e_dir
 
     def energy_from_precomputed(
@@ -1550,23 +1419,11 @@ class CometEnergyModule(nn.Module):
         return aux, e_pos_sub.detach().mean(), e_neg_stack.detach().mean()
 
 
-# ---------------------------------------------------------------------------
 # Model 3: M3CometJEPAEBM (and M3-Amort with n_inf_steps=0)
-# ---------------------------------------------------------------------------
 
 
 class M3CometJEPAEBM(_BaseDynamicDynStringModel):
-    """M3: COMET-Factored Latent-Rule JEPA-EBM (with M3-Amort when n_inf_steps=0).
-
-    Features:
-    - Shared AdjacentRelationalFrontend + EMA target encoder (momentum=0.99, stop-grad).
-    - COMET-factored 2-slot spatially local energy (d_z=32, 16 dims/slot).
-    - Anti-collapse VICReg (on h_t & z*) + 3-tier self-supervised IRED InfoNCE.
-    - Residual-norm Barron GNC causal sliding-window inference (W=6, N_inf=6:
-      steps 1-3 Charbonnier -> steps 4-6 Cauchy, truncated backprop last 1 step).
-    - Optional top-B (B=4) differentiable pointer-space candidate energy reranking.
-    - Exposes `z_override` in forward() and `decode_from_z()` for causal z*-swap tests.
-    """
+    """M3: COMET-Factored Latent-Rule JEPA-EBM (with M3-Amort when n_inf_steps=0)."""
 
     def __init__(
         self,
@@ -1724,7 +1581,7 @@ class M3CometJEPAEBM(_BaseDynamicDynStringModel):
         with torch.no_grad():
             u_bar = _compute_single_frame_state(self.target_frontend, frames)  # [B, T, L, d]
 
-        # Precompute strictly 2-frame Markov COMET features for transitions 0..T-2 (s_{t-1} -> s_t)
+        # Precompute strictly 2-frame Markov COMET features for transitions 0.T-2 (s_{t-1} -> s_t)
         phi_both = self.energy.precompute_source_features(u_single[:, :-1])
         h_bar_all = self.energy.encode_targets(u_bar)
         h_bar_prev = h_bar_all[:, :-1]
@@ -1761,12 +1618,12 @@ class M3CometJEPAEBM(_BaseDynamicDynStringModel):
                 phi_both, h_bar_slots, z_star, h_bar_prev=h_bar_prev
             )
 
-        # Learned EBM direction posterior p(d | s_{t-1}, s_t, z*) = softmax(-3 * e_dir) (zero oracle!)
+        # Learned EBM direction posterior p(d | s_{t-1}, s_t, z*) = softmax(-3 * e_dir) (zero oracle.)
         dir_post = F.softmax(-3.0 * e_dir, dim=-1)  # [B, T-1, 2]
         dir_zero = torch.full((bsz, 1, 2), 0.5, device=frames.device, dtype=z_star.dtype)
         dir_for_decode = torch.cat([dir_zero, dir_post], dim=1)  # [B, T, 2]
 
-        # Pad z_0 = 0 for frame t=0; for t >= 1 use causal z_star[:, t-1] inferred from 1..t
+        # Pad z_0 = 0 for frame t=0; for t >= 1 use causal z_star[:, t-1] inferred from 1.t
         z_zero = torch.zeros((bsz, 1, self.d_z), device=frames.device, dtype=z_star.dtype)
         z_for_decode = torch.cat([z_zero, z_star], dim=1)  # [B, T, d_z]
 
@@ -1855,31 +1712,11 @@ class M3CometJEPAEBM(_BaseDynamicDynStringModel):
         return logits_last
 
 
-# ---------------------------------------------------------------------------
 # Model 4: M4EYaadHybrid (Dual-Criterion Energy-Gated Fast Weights)
-# ---------------------------------------------------------------------------
 
 
 class M4EYaadHybrid(_BaseDynamicDynStringModel):
-    """M4-EYaad: Dual-Criterion Energy-Gated Dynamic Fast Weights (#19).
-
-    Combines corrected Gated DeltaNet / Huber-Yaad fast weights with M3's COMET
-    energy scorer to break the C2a/C2b-vs-B4 Pareto frontier:
-      - E_cur(t) = E_theta(s_{t-1}, s_t; z_{t-1})  (surprise under current rule)
-      - E_law(t) = min_z E_theta(s_{t-1}, s_t; z)  (1-step lawfulness check)
-      - cos(g_{t-1}, g_t)                          (directional gradient alignment)
-
-    Default step uses Cauchy IRLS weight w_t = c^2 / (c^2 + E_cur(t)) to block
-    C2a/C2b glitches. Fast-flush trigger (alpha_t -> 0.05, full write plasticity)
-    fires iff:
-      (a) 1-step lawful shift: E_cur(t) > tau_cur AND E_law(t) < tau_law
-          (catches sparse B4-boundary shifts in 1 step while ignoring teleports), OR
-      (b) 2-step aligned persistence: E_cur(t-1), E_cur(t) > tau_cur AND cos(g_{t-1}, g_t) > 0
-          (catches B4-stride & unseen strides in 2 steps while rejecting C2a opposing glitches).
-
-    Public eval-time Pareto sweep attributes:
-        `tau_cur`, `tau_law`, `c_scale`, `delta`
-    """
+    """M4-EYaad: Dual-Criterion Energy-Gated Dynamic Fast Weights (#19)."""
 
     def __init__(
         self,
@@ -2034,7 +1871,7 @@ class M4EYaadHybrid(_BaseDynamicDynStringModel):
         h_bar_prev = h_bar_all[:, :-1]
         h_bar_slots = h_bar_all[:, 1:]
 
-        # Step A: Vectorized 1-step lawfulness check across ALL (B, T-1) transitions in parallel!
+        # Step A: Vectorized 1-step lawfulness check across ALL (B, T-1) transitions in parallel.
         # E_law(t) = min_{z, d} E_theta(s_{t-1}, s_t; z, d)
         create_graph_last = self.training and torch.is_grad_enabled()
         n_all = bsz * t_tr
@@ -2114,7 +1951,7 @@ class M4EYaadHybrid(_BaseDynamicDynStringModel):
                 high_cur = torch.zeros(bsz, device=device, dtype=torch.bool)
             else:
                 # Evaluate surprise under current rule z_{t-1} AND active direction d_{t-1}
-                # (so a B4_boundary direction-flip bounce yields High E_cur + Low E_law!)
+                # (so a B4_boundary direction-flip bounce yields High E_cur + Low E_law.)
                 with torch.no_grad():
                     _, e_cur_dir = self.energy.energy_from_precomputed_with_dir(
                         phi_both[:, tr], h_bar_slots[:, tr], z_cur, h_bar_prev=h_bar_prev[:, tr]
@@ -2130,15 +1967,15 @@ class M4EYaadHybrid(_BaseDynamicDynStringModel):
                 cos_v = F.cosine_similarity(prev_v, v_t.detach(), dim=-1, eps=1e-6)
 
                 high_cur = e_cur_t > tau_cur
-                # Criterion (a): 1-step lawful shift (catches B4-boundary & lawful B4-stride in 1 step!)
+                # Criterion (a): 1-step lawful shift (catches B4-boundary & lawful B4-stride in 1 step.)
                 trig_1step = high_cur & (el_t < tau_law)
                 # Criterion (b): 2-step aligned persistence (catches B4-stride & OOD strides in 2 steps,
-                # while rejecting C2a opposing jumps and C2b 1-step jumps!)
+                # while rejecting C2a opposing jumps and C2b 1-step jumps.)
                 trig_2step = prev_high_cur & high_cur & has_prev_step & (cos_v > 0.5)
                 flush_t = trig_1step | trig_2step
 
                 flush_f = flush_t.to(dtype).unsqueeze(-1)  # [B, 1]
-                # On flush: spike forget gate alpha_t -> 0.05 and restore full write plasticity!
+                # On flush: spike forget gate alpha_t -> 0.05 and restore full write plasticity.
                 alpha_eff = torch.where(
                     flush_t.unsqueeze(-1), torch.full_like(a_t, 0.05), a_t
                 )
@@ -2284,22 +2121,11 @@ class M4EYaadHybrid(_BaseDynamicDynStringModel):
         return logits_last[:, 0]
 
 
-# ---------------------------------------------------------------------------
 # Model 5: M4EYaadV2 (Retention-Floored Dual-Energy + 2-Step Shared-Latent E-Yaad)
-# ---------------------------------------------------------------------------
 
 
 class SignedCometEnergyModule(nn.Module):
-    """Signed COMET-Factored 2-Layer Spatially Local JEPA Energy for M4EYaadV2.
-
-    Directly encodes signed kinematics (direction * stride, boundary) inside `z`,
-    removing the unused `d_prev` direction channel from v1 while doubling throughput.
-    Trained with strong local kinematic hard negatives (delta in {-3,-2,-1,+1,+2,+3},
-    stay-in-place, direction reversal, and in-batch wrong-z — ZERO >=15-cell teleport
-    prior!) so E(s_{t-1}, s_t; z) sharply separates even 1-cell stride perturbations
-    (e.g., HOP(2) vs HOP(3)) and supports exact 2-step shared-latent consistency:
-        E_2step(t) = 0.5 * min_z [ E(s_{t-2}, s_{t-1}; z) + E(s_{t-1}, s_t; z) ].
-    """
+    """Signed COMET-Factored 2-Layer Spatially Local JEPA Energy for M4EYaadV2."""
 
     def __init__(
         self,
@@ -2352,7 +2178,7 @@ class SignedCometEnergyModule(nn.Module):
             p_ema.data.mul_(momentum).add_(p_on.data, alpha=1.0 - momentum)
 
     def encode_targets(self, u_bar: torch.Tensor) -> torch.Tensor:
-        """Project EMA target embeddings [..., L, d_model] -> [..., M, L, d_slot] (LayerNormed)."""
+        """Project EMA target embeddings [., L, d_model] -> [., M, L, d_slot] (LayerNormed)."""
         lead = u_bar.shape[:-2]
         length = u_bar.shape[-2]
         proj = self.ema_target_proj(u_bar)
@@ -2361,19 +2187,19 @@ class SignedCometEnergyModule(nn.Module):
         return F.layer_norm(proj, (self.d_slot,))
 
     def precompute_source_features(self, u_prev: torch.Tensor) -> torch.Tensor:
-        """Precompute slot features [..., M, L, d_hidden] from single-frame u_prev [..., L, d_model]."""
+        """Precompute slot features [., M, L, d_hidden] from single-frame u_prev [., L, d_model]."""
         lead = u_prev.shape[:-2]
         length = u_prev.shape[-2]
-        h = self.slot_in_enc(self.in_norm(u_prev))  # [..., L, M * d_hidden]
+        h = self.slot_in_enc(self.in_norm(u_prev))  # [., L, M * d_hidden]
         h = h.reshape(*lead, length, self.n_slots, self.d_hidden)
-        return h.movedim(-2, -3)  # [..., M, L, d_hidden]
+        return h.movedim(-2, -3)  # [., M, L, d_hidden]
 
     @staticmethod
     def compute_cell_saliency(
         h_bar_slots: torch.Tensor,
         h_bar_prev: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Compute detached saliency weights [..., M, L] focused on active/changed cells."""
+        """Compute detached saliency weights [., M, L] focused on active/changed cells."""
         hb_dev = h_bar_slots.detach() - h_bar_slots.detach().mean(dim=-2, keepdim=True)
         sal_dev = torch.sqrt((hb_dev * hb_dev).mean(dim=-1) + 1e-8)
         if h_bar_prev is not None:
@@ -2383,7 +2209,7 @@ class SignedCometEnergyModule(nn.Module):
         else:
             hb_sal = sal_dev
         hb_sal_norm = hb_sal / (hb_sal.amax(dim=-1, keepdim=True) + 1e-5)
-        return F.softmax(8.0 * hb_sal_norm, dim=-1)  # [..., M, L]
+        return F.softmax(8.0 * hb_sal_norm, dim=-1)  # [., M, L]
 
     def energy_from_precomputed(
         self,
@@ -2392,19 +2218,12 @@ class SignedCometEnergyModule(nn.Module):
         z: torch.Tensor,
         h_bar_prev: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Compute strictly non-negative signed COMET energy [...].
-
-        Args:
-            phi: [..., M, L, d_hidden]
-            h_bar_slots: [..., M, L, d_slot]
-            z: [..., d_z]
-            h_bar_prev: Optional [..., M, L, d_slot]
-        """
+        """Compute strictly non-negative signed COMET energy [.]."""
         lead = phi.shape[:-3]
-        z_slots = z.reshape(*lead, self.n_slots, self.d_z_slot)  # [..., M, d_z_slot]
+        z_slots = z.reshape(*lead, self.n_slots, self.d_z_slot)  # [., M, d_z_slot]
 
         gb1 = torch.matmul(z_slots.unsqueeze(-2), self.film1_w).squeeze(-2) + self.film1_b
-        g1, b1 = gb1.chunk(2, dim=-1)  # [..., M, d_hidden]
+        g1, b1 = gb1.chunk(2, dim=-1)  # [., M, d_hidden]
         h1 = F.gelu(phi * (1.0 + g1.unsqueeze(-2)) + b1.unsqueeze(-2))
 
         h2_lin = torch.matmul(h1, self.mid_w) + self.mid_b.unsqueeze(-2)
@@ -2412,17 +2231,17 @@ class SignedCometEnergyModule(nn.Module):
         g2, b2 = gb2.chunk(2, dim=-1)
         h2 = F.gelu(h2_lin * (1.0 + g2.unsqueeze(-2)) + b2.unsqueeze(-2))
 
-        pred = torch.matmul(h2, self.out_w) + self.out_b.unsqueeze(-2)  # [..., M, L, d_slot]
+        pred = torch.matmul(h2, self.out_w) + self.out_b.unsqueeze(-2)  # [., M, L, d_slot]
 
         diff = pred - h_bar_slots
-        e_cell = (diff * diff).mean(dim=-1)  # [..., M, L]
+        e_cell = (diff * diff).mean(dim=-1)  # [., M, L]
         w_cell = self.compute_cell_saliency(h_bar_slots, h_bar_prev=h_bar_prev)
         w_err = F.softmax(3.0 * e_cell.detach(), dim=-1)
         e_slot = (
             0.10 * e_cell.mean(dim=-1)
             + 0.70 * (w_cell * e_cell).sum(dim=-1)
             + 0.20 * (w_err * e_cell).sum(dim=-1)
-        )  # [..., M]
+        )  # [., M]
         return e_slot.sum(dim=-1)
 
     def infer_z_single_step(
@@ -2486,15 +2305,7 @@ class SignedCometEnergyModule(nn.Module):
         z_reg: float = 5e-3,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Minimize a SINGLE shared latent z jointly over 2 consecutive transitions:
-            E_2step = 0.5 * min_z [ E(t-1; z) + E(t; z) ].
-
-        Args:
-            phi_pair: [N, 2, M, L, d_hidden]
-            hb_pair:  [N, 2, M, L, d_slot]
-            hbp_pair: Optional [N, 2, M, L, d_slot]
-            z_init:   Optional [N, d_z]
-        Returns:
-            (z_2step: [N, d_z], e_2step: [N]) — detached (strictly inference-time gate).
+        E_2step = 0.5 * min_z [ E(t-1; z) + E(t; z) ].
         """
         n_items = phi_pair.shape[0]
         device = phi_pair.device
@@ -2542,12 +2353,7 @@ class SignedCometEnergyModule(nn.Module):
         temp: float = 0.15,
         n_sub_t: int = 4,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Local kinematic hard-negative InfoNCE + pos-anchor + VICReg + amortized distillation.
-
-        Uses strictly local kinematic shifts (-3, -2, -1, +1, +2, +3), stay-in-place (s_{t-1}),
-        direction reversal (s_t -> s_{t-1}), and in-batch wrong-z mismatches — ZERO >=15-cell
-        synthetic teleport prior!
-        """
+        """Local kinematic hard-negative InfoNCE + pos-anchor + VICReg + amortized distillation."""
         bsz, t_len, length = frames.shape
         device = frames.device
         tgt_frames = frames[:, 1:]  # [B, T-1, L]
@@ -2643,27 +2449,7 @@ class SignedCometEnergyModule(nn.Module):
 
 
 class M4EYaadV2(_BaseDynamicDynStringModel):
-    """M4-EYaad-v2: Retention-Floored Dual-Energy + 2-Step Shared-Latent Consistency Hybrid.
-
-    Surgically fixes every verified failure mode of v1 (#58, #63, #64):
-      1. Retention floor `alpha_min=0.5` + bounded normal write rate `beta_max=0.5` prevent
-         fast-weight memory from collapsing to a 1-step memoryless register during training.
-      2. Baseline-shifted Cauchy IRLS (`w_t = c^2 / (c^2 + max(0, E_cur - e_base)^2)`) gives
-         `w_t ~ 1.0` on clean inliers and `w_t -> 0` on outliers (with identical train/eval
-         gating — ZERO train-only `w_write` floor mismatch) and freezes memory on rejected
-         outliers (`alpha_default = 1 - w_t * (1 - alpha_t)`).
-      3. Deletes broken `cos_v > 0.5` completely and replaces it with exact 2-step shared-latent
-         energy consistency:
-             E_2step(t) = 0.5 * min_z [ E(s_{t-2}, s_{t-1}; z) + E(s_{t-1}, s_t; z) ]
-         which rejects BOTH opposing teleports AND 1-frame matched-displacement perturbations
-         (`HOP(2)->HOP(3)->HOP(1)->HOP(2)`) while catching persistent shifts at lag 2.
-      4. Boundary-proximal 1-step `E_law_1(t) = min_z E(s_{t-1}, s_t; z)` (optional toggle
-         `use_elaw1`, `elaw1_boundary_only`) catches sparse WRAP->BOUNCE shifts in 1 step
-         without falsely firing on interior matched-displacement glitches.
-      5. Signed 2-layer COMET energy trained strictly with local kinematic hard negatives
-         (ZERO >=15-cell teleport prior) + `calibrate_thresholds_from_loader(batches)` for
-         100% leak-free train-alphabet (`AB/CD`) quantile calibration.
-    """
+    """M4-EYaad-v2: Retention-Floored Dual-Energy + 2-Step Shared-Latent Consistency Hybrid."""
 
     def __init__(
         self,
@@ -2867,12 +2653,7 @@ class M4EYaadV2(_BaseDynamicDynStringModel):
         q_clean_law: float = 0.92,
         q_clean_2step: float = 0.90,
     ) -> Dict[str, Any]:
-        """Calibrate (e_base, c_scale, tau_cur, tau_law, tau_2step) strictly from train-alphabet batches.
-
-        Accepts a list of batch dicts (with key `'frames'`) or raw `LongTensor[B, T, L]` tensors.
-        Uses ZERO test-alphabet (`XY`) or test-suite data: computes clean in-distribution quantiles
-        and local `±1` kinematic mismatch quantiles directly on the supplied train-alphabet episodes.
-        """
+        """Calibrate (e_base, c_scale, tau_cur, tau_law, tau_2step) strictly from train-alphabet batches."""
         was_training = self.training
         self.eval()
         device = next(self.parameters()).device
@@ -3068,7 +2849,7 @@ class M4EYaadV2(_BaseDynamicDynStringModel):
         x_trans = self.trans_pool(h_trans, h_ref=u_single)  # [B, T, d]
         x_state = self.state_pool(u_single)  # [B, T, d]
 
-        # Amortized warm-start z_prop for transitions 0..T-2
+        # Amortized warm-start z_prop for transitions 0.T-2
         z_prop_all = self.z_prop_head(x_trans[:, 1:])  # [B, T-1, d_z]
 
         # Step A: Vectorized 1-step lawfulness check E_law_1(t) = min_z E(s_{t-1}, s_t; z)
@@ -3114,7 +2895,7 @@ class M4EYaadV2(_BaseDynamicDynStringModel):
         alpha_raw_all = self.alpha_min + (1.0 - self.alpha_min) * torch.sigmoid(self.alpha_gate(x_trans))
         beta_raw_all = self.beta_max * torch.sigmoid(self.beta_gate(x_trans))
 
-        # Active gating thresholds (identical logic in train & eval — zero train-only w_write hack!)
+        # Active gating thresholds (identical logic in train & eval — zero train-only w_write hack.)
         if self.is_calibrated:
             e_base = float(self.e_base)
             c_sc = max(0.05, float(self.c_scale))
@@ -3201,7 +2982,7 @@ class M4EYaadV2(_BaseDynamicDynStringModel):
                     if self.elaw1_boundary_only:
                         trig_1 = trig_1 & near_bnd[:, tr]
 
-                # Criterion (b): True 2-step shared-latent consistency E_2step (replaces broken cos_v!)
+                # Criterion (b): True 2-step shared-latent consistency E_2step (replaces broken cos_v.)
                 if self.use_e2step:
                     cand_2 = prev_high_cur & high_cur & has_prev_step & (~trig_1)
                     if cand_2.any():
@@ -3234,7 +3015,7 @@ class M4EYaadV2(_BaseDynamicDynStringModel):
 
                 # Smooth outlier freeze: w_t->0 => (alpha_def->1, beta_def->0) preserves S_{t-1} exactly;
                 # w_t->1 => (alpha_def->a_t >= alpha_min, beta_def->b_t <= beta_max).
-                # Flush overrides retention to 0.05 and write rate to 0.95 for instant shift adaptation!
+                # Flush overrides retention to 0.05 and write rate to 0.95 for instant shift adaptation.
                 alpha_default = 1.0 - w_col * (1.0 - a_t)
                 beta_default = b_t * w_col
                 alpha_eff = torch.where(
@@ -3391,9 +3172,7 @@ class M4EYaadV2(_BaseDynamicDynStringModel):
         return logits_last[:, 0]
 
 
-# ---------------------------------------------------------------------------
 # Factory
-# ---------------------------------------------------------------------------
 
 
 def build_dynamic_model(
@@ -3402,10 +3181,7 @@ def build_dynamic_model(
     d_model: int = 96,
     **kwargs: Any,
 ) -> _BaseDynamicDynStringModel:
-    """Build one of the dynamic memory / JEPA-EBM / hybrid models.
-
-    Supported names: ["M2a", "M2b", "M2b-floor", "M2b-resgate", "M3", "M3-Amort", "M4-EYaad", "M4-EYaad-v2"].
-    """
+    """Build one of the dynamic memory / JEPA-EBM / hybrid models."""
     key = name.strip()
     if key == "M2a":
         return M2aGatedDeltaNet(frontend_mode=frontend_mode, d_model=d_model, **kwargs)

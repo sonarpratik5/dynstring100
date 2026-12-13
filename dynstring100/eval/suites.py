@@ -1,17 +1,4 @@
-"""Leak-free evaluation suites, Pareto sweeper, and representation diagnostics for DynString-100.
-
-Implements:
-  - Core metrics: Exact-Frame Accuracy, Actor IoU / Exact Match, H=8 Autoregressive Rollout Exact Match
-    (NEVER naive per-character background accuracy).
-  - Suite A: ID (AB), Role-Reversal (BA), OOD Unseen (XY), broken down by Sparse (w=1) vs Balanced (w=50)
-    with Symbol-Invariance Gap Δ_sym.
-  - Suite B: B1 (Interp k=4, Extrap k=6), B2 (Compositional HOP(3)+BOUNCE on XY), B3 (Length L=150),
-    B4-stride (HOP(2)->HOP(3)), B4-boundary (WRAP->BOUNCE) with exact post-obs_t recovery metrics.
-  - Suite C: C1 quirk probability-mass leakage ΔP(77|42) on AB & XY, C2a transient glitch, C2b 1-step jump.
-  - C2-vs-B4 Pareto sweeper for M2b (delta, alpha_scale) and M4-EYaad (tau_cur, tau_law).
-  - M3/M4 Representation Diagnostics: RankMe(Z*), RankMe(H), cross-alphabet twin cos(z*_AB, z*_XY),
-    and causal z*-swap accuracy.
-"""
+"""Evaluation metrics and multi-suite rollouts for DynString-100."""
 
 from __future__ import annotations
 
@@ -24,7 +11,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from data import (
+from dynstring100.data import (
     DEFAULT_K,
     OOD_XY,
     T1,
@@ -34,12 +21,10 @@ from data import (
     sample_batch,
     step_state,
 )
-from models_static import copy_predict_probs
+from dynstring100.models.static import copy_predict_probs
 
 
-# ---------------------------------------------------------------------------
 # Core Prediction & Leak-Free Metric Helpers
-# ---------------------------------------------------------------------------
 
 
 def predict_probs_and_tokens(
@@ -47,7 +32,7 @@ def predict_probs_and_tokens(
     logits: torch.Tensor,
     frames_src: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Convert raw model logits [B, T_s, L, ...] to symbol probs [B, T_s, L, V] and tokens [B, T_s, L]."""
+    """Convert raw model logits [B, T_s, L, .] to symbol probs [B, T_s, L, V] and tokens [B, T_s, L]."""
     mode = getattr(model, "output_mode", "copy")
     if mode == "vocab":
         probs = F.softmax(logits.float(), dim=-1)
@@ -158,14 +143,14 @@ def evaluate_standard_split(
         H = T - K
         weights.append(B)
 
-        # Forward (note: M3/M4 use autograd internally for z-inference, so do NOT wrap in no_grad blindly!)
+        # Forward (note: M3/M4 use autograd internally for z-inference, so do NOT wrap in no_grad blindly.)
         with torch.enable_grad() if _needs_grad_at_eval(model) else torch.no_grad():
             out = model(frames, context_len=K, return_aux=False)
             logits = out["logits"].detach()
 
         with torch.no_grad():
             _, preds = predict_probs_and_tokens(model, logits, frames[:, :-1])
-            # logits[:, t] predicts frames[:, t+1]; target frames K..T-1 correspond to t = K-1..T-2
+            # logits[:, t] predicts frames[:, t+1]; target frames K.T-1 correspond to t = K-1.T-2
             tf_m = _compute_batch_metrics(
                 preds[:, K - 1 :],
                 frames[:, K:],
@@ -213,9 +198,7 @@ def _needs_grad_at_eval(model: nn.Module) -> bool:
     return ("ebm" in cls_name) or ("eyaa" in cls_name) or ("comet" in cls_name)
 
 
-# ---------------------------------------------------------------------------
 # Suite A: Symbol OOD & Role-Reversal (Sparse w=1 vs Balanced w=50)
-# ---------------------------------------------------------------------------
 
 
 def build_suite_a_cache(
@@ -272,9 +255,7 @@ def evaluate_suite_a(
     return out
 
 
-# ---------------------------------------------------------------------------
 # Suite B: B1 Stride, B2 Comp, B3 Length, B4 Mid-Stream Shifts
-# ---------------------------------------------------------------------------
 
 
 def _clear_mps(device: torch.device) -> None:
@@ -307,12 +288,7 @@ def evaluate_b4_split(
     max_curve_lags: int = 8,
     recovery_thresh: float = 0.90,
 ) -> Dict[str, Any]:
-    """Evaluate mid-stream rule shift strictly relative to exact counterfactual `obs_t`.
-
-    At transition `t = obs_t`, frames[:, obs_t + 1] is the FIRST observation of the new rule.
-    Therefore, lag `d >= 1` after observing the discrepancy corresponds to transition
-    `t = obs_t + d` predicting `frames[:, obs_t + d + 1]`.
-    """
+    """Evaluate mid-stream rule shift strictly relative to exact counterfactual `obs_t`."""
     model.eval()
     pre_hits: List[float] = []
     post_hits: List[float] = []
@@ -336,11 +312,11 @@ def evaluate_b4_split(
         t_max = T - 1  # number of transitions
         for b in range(B):
             obs_t = int(meta[b]["obs_t"])
-            # Pre-shift accuracy: transitions K-1 .. obs_t - 1
+            # Pre-shift accuracy: transitions K-1 . obs_t - 1
             for t in range(K - 1, min(obs_t, t_max)):
                 pre_hits.append(float(exact_mat[b, t]))
 
-            # Post-observation transitions: obs_t + 1 .. T - 2 (lag d = t - obs_t >= 1)
+            # Post-observation transitions: obs_t + 1 . T - 2 (lag d = t - obs_t >= 1)
             max_avail_lag = (t_max - 1) - obs_t
             ep_rec: Optional[float] = None
             for d in range(1, max_avail_lag + 1):
@@ -396,9 +372,7 @@ def evaluate_suite_b(
     }
 
 
-# ---------------------------------------------------------------------------
 # Suite C: C1 Quirk Probability Leakage ΔP(77|42), C2a Glitch, C2b Jump
-# ---------------------------------------------------------------------------
 
 
 def build_suite_c_cache(
@@ -530,9 +504,7 @@ def evaluate_all_suites(
     }
 
 
-# ---------------------------------------------------------------------------
 # C2-vs-B4 Pareto Frontier Sweeper (Eval-Time on Frozen Checkpoints)
-# ---------------------------------------------------------------------------
 
 
 def _eval_pareto_point(
@@ -611,11 +583,7 @@ def sweep_m4_eyaa_pareto(
     c_scales: Sequence[float] = (0.5, 1.0),
     do_rollout: bool = False,
 ) -> List[Dict[str, float]]:
-    """Sweep `(tau_cur, tau_law, c_scale)` on frozen M4EYaadHybrid checkpoint.
-
-    If `tau_curs`/`tau_laws` are omitted, calibrates sweep range around the model's
-    observed in-distribution `e_pos` and negative `e_neg` energy scale.
-    """
+    """Sweep `(tau_cur, tau_law, c_scale)` on frozen M4EYaadHybrid checkpoint."""
     orig_tau_cur = float(getattr(model, "tau_cur", 1.8))
     orig_tau_law = float(getattr(model, "tau_law", 1.0))
     orig_c_scale = float(getattr(model, "c_scale", 1.0))
@@ -671,9 +639,7 @@ def sweep_m4_eyaa_pareto(
     return points
 
 
-# ---------------------------------------------------------------------------
 # M3 / M4 Representation Diagnostics: RankMe, Twin Cosine, Causal z*-Swap
-# ---------------------------------------------------------------------------
 
 
 def compute_rankme(x: torch.Tensor, eps: float = 1e-12) -> float:
@@ -717,12 +683,7 @@ def _causal_z_swap_eval(
     batch1: Dict[str, Any],
     batch2: Dict[str, Any],
 ) -> Dict[str, float]:
-    """Causal z*-swap: condition batch1's current frame s_{K-1} on batch2's inferred rule z*_2.
-
-    Matches episodes with identical motion direction (`dir1 == dir2`) and distinct strides
-    on WRAP so the counterfactual target under `(rule2, dir1)` is 100% unambiguous even
-    when direction is estimated separately from stride/boundary.
-    """
+    """Causal z*-swap: condition batch1's current frame s_{K-1} on batch2's inferred rule z*_2."""
     frames1: torch.Tensor = batch1["frames"]
     frames2: torch.Tensor = batch2["frames"]
     K = int(batch1["context_len"])

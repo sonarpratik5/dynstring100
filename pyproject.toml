@@ -1,7 +1,9 @@
 [project]
 name = "dynstring100"
-version = "0.1.0"
-description = "DynString-100: Controlled OOD pattern induction, dynamic memory, and EBM benchmark"
+version = "0.2.0"
+description = "DynString-100: Standalone 1D Symbolic Benchmark for OOD Generalization, Event-Gated Fast Weights, and Freeze-and-Confirm Memory"
+readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.10,<3.13"
 dependencies = [
     "torch>=2.4.0",

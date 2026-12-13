@@ -1,19 +1,4 @@
-"""Step 1A Stress Tests & Mechanism Ablation for DynString-100 (Zero Retraining).
-
-Evaluates existing saved checkpoints in `results/checkpoints/` locally on Apple M5:
-  - Test 1A.1: Long Multi-Shift Streams (T in {64, 128, 200}), including native M1
-    AND sliding-window (W=16) M1 no-strawman control!
-  - Test 1A.2: Immediate-Lag Glitch Stress Tests (Lag-0 glitch_t=6, Direct last-frame
-    glitch_t=7, and Shift+Glitch collision at shift_t=12, glitch_t=16).
-  - Test 1A.3: Zero-Cost M4-EYaad Mechanism Ablation isolating E_law across 5 gate modes
-    (A: Full E-Yaad, B: No-E_law, C: No-Cosine, D: Pure Cauchy-Yaad, E: Unweighted fast
-    weights) at both default and best-Pareto thresholds, with exact per-event trigger
-    firing diagnostics (clean vs. glitch vs. stride-shift vs. boundary-shift).
-
-Outputs:
-  - results/step1a_results.json
-  - results/fig4_step1a_stress_test.png
-"""
+"""Step-1a stress-test evaluation and plotting for DynString-100."""
 
 from __future__ import annotations
 
@@ -32,7 +17,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from data import (
+from dynstring100.data import (
     DEFAULT_K,
     DEFAULT_L,
     OOD_XY,
@@ -44,32 +29,31 @@ from data import (
     sample_batch,
     step_state,
 )
-from eval_suites import (
+from dynstring100.eval.suites import (
     _needs_grad_at_eval,
     build_suite_b_cache,
     evaluate_b4_split,
     predict_probs_and_tokens,
 )
-from models_dynamic import (
+from dynstring100.models.dynamic import (
     M4EYaadHybrid,
     _compute_single_frame_state,
     build_dynamic_model,
     huber_grad,
 )
-from models_static import build_static_model, copy_predict_tokens
+from dynstring100.models.static import build_static_model, copy_predict_tokens
 
 
-ROOT_DIR = Path(__file__).resolve().parent
-RESULTS_DIR = ROOT_DIR / "results"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+RESULTS_DIR = REPO_ROOT / "results"
+FIGURES_DIR = RESULTS_DIR / "figures"
 CKPT_DIR = RESULTS_DIR / "checkpoints"
 METRICS_PATH = RESULTS_DIR / "metrics.json"
 OUT_JSON = RESULTS_DIR / "step1a_results.json"
-OUT_FIG = RESULTS_DIR / "fig4_step1a_stress_test.png"
+OUT_FIG = FIGURES_DIR / "fig4_step1a_stress_test.png"
 
 
-# ---------------------------------------------------------------------------
 # Device & Checkpoint Helpers
-# ---------------------------------------------------------------------------
 
 
 def get_device(prefer: str = "auto") -> torch.device:
@@ -123,9 +107,7 @@ def load_checkpoint_model(
     return m
 
 
-# ---------------------------------------------------------------------------
 # Sliding-Window Wrapper for Static M1 (No-Strawman Control for T > 16)
-# ---------------------------------------------------------------------------
 
 
 def forward_static_sliding_window(
@@ -134,14 +116,7 @@ def forward_static_sliding_window(
     window: int = 16,
     chunk_windows: int = 16,
 ) -> torch.Tensor:
-    """Strictly causal sliding-window inference for static M1 at arbitrary T.
-
-    - For t < window - 1: uses single forward pass on frames[:, :window].
-    - For t >= window - 1: calls `_encode_and_predict_all(frames[:, t - window + 1 : t + 1])[:, -1]`
-      to predict frames[:, t+1] from the most recent `window` frames, keeping RoPE
-      positions strictly inside [0, W-1].
-    Returns copy_logits [B, T-1, L, L].
-    """
+    """Strictly causal sliding-window inference for static M1 at arbitrary T."""
     bsz, t_len, length = frames.shape
     if t_len <= window:
         with torch.no_grad():
@@ -149,11 +124,11 @@ def forward_static_sliding_window(
 
     logits_out = torch.empty((bsz, t_len - 1, length, length), device=frames.device, dtype=torch.float32)
     with torch.no_grad():
-        # First window covers transitions 0 .. window - 2 (predicting frames 1 .. window - 1)
+        # First window covers transitions 0 . window - 2 (predicting frames 1 . window - 1)
         first_all, _ = model._encode_and_predict_all(frames[:, :window])
         logits_out[:, : window - 1] = first_all[:, :-1]
 
-        # Remaining transitions t = window - 1 .. t_len - 2 (predicting frame t+1 from t-W+1..t)
+        # Remaining transitions t = window - 1 . t_len - 2 (predicting frame t+1 from t-W+1.t)
         rem_ts = list(range(window - 1, t_len - 1))
         for start in range(0, len(rem_ts), chunk_windows):
             sub_ts = rem_ts[start : start + chunk_windows]
@@ -166,9 +141,7 @@ def forward_static_sliding_window(
     return logits_out
 
 
-# ---------------------------------------------------------------------------
 # Test 1A.1: Long Multi-Shift Streams (T in {64, 128, 200})
-# ---------------------------------------------------------------------------
 
 
 def sample_long_multishift_batches(
@@ -179,12 +152,7 @@ def sample_long_multishift_batches(
     device: torch.device,
     length: int = DEFAULT_L,
 ) -> List[Dict[str, Any]]:
-    """Generate unseen XY streams of length T with sequential stride shifts every 25-30 steps.
-
-    70% WRAP shifting across trained strides {1, 2, 3, 5}; 30% BOUNCE shifting across
-    trained bounce strides {1, 2} (ensuring in-distribution primitives & repeated wall hits).
-    Records exact counterfactual `shift_obs_ts` (every step where new rule first differs).
-    """
+    """Generate unseen XY streams of length T with sequential stride shifts every 25-30 steps."""
     rng = np.random.default_rng(seed)
     batches: List[Dict[str, Any]] = []
     remaining = n_episodes
@@ -363,9 +331,7 @@ def evaluate_long_multishift(
     }
 
 
-# ---------------------------------------------------------------------------
 # Test 1A.2: Immediate-Lag Glitch & Shift+Glitch Collision Stress Tests
-# ---------------------------------------------------------------------------
 
 
 def sample_immediate_glitch_batches(
@@ -504,13 +470,7 @@ def evaluate_shift_glitch_collision(
     model: nn.Module,
     batches: List[Dict[str, Any]],
 ) -> Dict[str, float]:
-    """Shift at t=12 (obs_t=12), glitch at t=16.
-
-    - post_shift_t13_15: predicting clean frames 14, 15, 16 (using logits[:, 13, 14, 15])
-      before the glitch frame 16 is ever observed!
-    - post_glitch_t18_20: predicting clean frames 18, 19, 20 (using logits[:, 17, 18, 19])
-      immediately after opposing corrupted transitions 15->16 and 16->17!
-    """
+    """Shift at t=12 (obs_t=12), glitch at t=16."""
     model.eval()
     ps_14, ps_15, ps_16 = [], [], []
     pg_18, pg_19, pg_20 = [], [], []
@@ -548,9 +508,7 @@ def evaluate_shift_glitch_collision(
     }
 
 
-# ---------------------------------------------------------------------------
 # Test 1A.3: Zero-Cost M4-EYaad Mechanism Ablation (5 Gate Modes + Trigger Rates)
-# ---------------------------------------------------------------------------
 
 
 GATE_MODES = (
@@ -568,7 +526,8 @@ def run_m4_ablated(
     mode: str,
 ) -> Dict[str, Any]:
     """Exact replica of M4EYaadHybrid._run_hybrid_scan with configurable gate ablation mode
-    and full per-step trigger firing diagnostics (no modification to models_dynamic.py)."""
+    and full per-step trigger firing diagnostics (no modification to models_dynamic.py).
+    """
     assert mode in GATE_MODES, f"Unknown mode: {mode}"
     model.eval()
     bsz, t_len, length = frames.shape
@@ -894,8 +853,8 @@ def evaluate_m4_ablation_suite(
             # Indexing note: tr = t - 1 is the transition (t-1 -> t).
             # For glitch_t=6: transitions 5->6 (tr=5) and 6->7 (tr=6) are glitch transitions;
             # clean steps are tr in {2, 3, 4, 8, 9, 10, 11}.
-            # For B4 (obs_t): transition obs_t -> obs_t+1 is tr = obs_t (1st new-rule transition!),
-            # and obs_t+1 -> obs_t+2 is tr = obs_t + 1 (2nd new-rule transition!).
+            # For B4 (obs_t): transition obs_t -> obs_t+1 is tr = obs_t (1st new-rule transition.),
+            # and obs_t+1 -> obs_t+2 is tr = obs_t + 1 (2nd new-rule transition.).
             trigger_diagnostics = {
                 "clean_steps": _aggregate_trigger_stats(g_outs, lambda m, t_tr: [2, 3, 4, 8, 9, 10, 11]),
                 "glitch_steps_5to6_6to7": _aggregate_trigger_stats(g_outs, lambda m, t_tr: [5, 6]),
@@ -914,9 +873,7 @@ def evaluate_m4_ablation_suite(
     }
 
 
-# ---------------------------------------------------------------------------
 # Publication Figure 4: Step 1A Stress Tests & Mechanism Ablation
-# ---------------------------------------------------------------------------
 
 
 def plot_fig4_step1a(results: Dict[str, Any], out_path: Path) -> None:
@@ -936,7 +893,7 @@ def plot_fig4_step1a(results: Dict[str, Any], out_path: Path) -> None:
 
     fig, axes = plt.subplots(2, 2, figsize=(15.5, 9.5))
 
-    # --- Panel A: Test 1A.1 Long Multi-Shift Streams (Final-Quarter Acc across T=64, 128, 200) ---
+    # Panel A: Test 1A.1 Long Multi-Shift Streams (Final-Quarter Acc across T=64, 128, 200)
     ax = axes[0, 0]
     t1 = results["test_1a1_long_streams"]
     Ts = [64, 128, 200]
@@ -964,7 +921,7 @@ def plot_fig4_step1a(results: Dict[str, Any], out_path: Path) -> None:
     ax.set_ylim(72, 101.5)
     ax.legend(loc="lower left", fontsize=7.6, ncol=2, frameon=True, framealpha=0.92)
 
-    # --- Panel B: Test 1A.2 Immediate-Lag Glitch Stress Tests ---
+    # Panel B: Test 1A.2 Immediate-Lag Glitch Stress Tests
     ax = axes[0, 1]
     t2 = results["test_1a2_immediate_glitch"]
     m_order = ["M1-Hard", "M1-Soft", "M2b_memoryless", "M2a_hard", "M2b_hard", "M2b_soft", "M3-Amort_hard", "M3_hard", "M4-EYaad_hard", "M4-EYaad_soft"]
@@ -1032,9 +989,7 @@ def plot_fig4_step1a(results: Dict[str, Any], out_path: Path) -> None:
     plt.close(fig)
 
 
-# ---------------------------------------------------------------------------
 # Main Runner
-# ---------------------------------------------------------------------------
 
 
 def main() -> None:
@@ -1091,7 +1046,7 @@ def main() -> None:
         "test_1a3_m4_ablation": {},
     }
 
-    # --- Run Tests 1A.1 & 1A.2 across all 9 saved checkpoints (+ M1 sliding-window W=16 controls) ---
+    # Run Tests 1A.1 & 1A.2 across all 9 saved checkpoints (+ M1 sliding-window W=16 controls)
     for label, model_name, fmode, ckpt_file in MODEL_SPECS:
         print(f"\n>>> Loading {label} ({ckpt_file})...", flush=True)
         model = load_checkpoint_model(model_name, fmode, ckpt_file, device)

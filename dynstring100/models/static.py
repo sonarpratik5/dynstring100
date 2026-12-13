@@ -1,18 +1,4 @@
-"""Static Bitter-Lesson Ladder models and shared symbol-agnostic utilities for DynString-100.
-
-Exports:
-- Constants: VOCAB_SIZE
-- Losses & Copy/Pointer Decoding:
-    marginalized_copy_loss, vocab_loss, copy_predict_probs, copy_predict_tokens
-- Shared Relational / Pointer / Backbone Components (reused by models_dynamic.py):
-    make_frozen_unit_embeddings, apply_rope_1d, AdjacentRelationalFrontend,
-    CopyPointerHead, AxialTransformerBlock, CausalSpatiotemporalBackbone
-- Static Models:
-    M0aVocabTransformer, M0bFrozenPointerTransformer, M0cBoixAdseraTransformer,
-    M1SoftAbstractor, M1HardRelational
-- Factory:
-    build_static_model, count_parameters
-"""
+"""Static Transformer baselines and copy-prediction heads for DynString-100."""
 
 from __future__ import annotations
 
@@ -47,9 +33,7 @@ __all__ = [
 ]
 
 
-# ---------------------------------------------------------------------------
 # Symbol-Agnostic Copy/Pointer Loss & Decoding Utilities
-# ---------------------------------------------------------------------------
 
 
 def marginalized_copy_loss(
@@ -57,22 +41,7 @@ def marginalized_copy_loss(
     frames: torch.Tensor,
     start_t: int = 0,
 ) -> torch.Tensor:
-    """Exact marginalized negative log-likelihood over all valid source cells.
-
-    For each target cell (b, t, i) predicting frames[b, t+1, i] from frames[b, t, :]:
-        P(s_{t+1}[i] | s_t) = sum_{j : s_t[j] == s_{t+1}[i]} softmax(copy_logits[b, t, i, :])[j]
-    Computed in log-space via numerically stable logsumexp so both sparse (w=1)
-    and balanced (w=50) blocks have exact, ambiguity-free gradients.
-
-    Args:
-        copy_logits: FloatTensor[B, T-1, L, L]
-        frames: LongTensor[B, T, L]
-        start_t: First transition index t to include in loss (0 <= start_t < T-1).
-                 Transition t predicts frames[:, t+1] from frames[:, t].
-
-    Returns:
-        Scalar mean NLL loss tensor.
-    """
+    """Exact marginalized negative log-likelihood over all valid source cells."""
     if copy_logits.ndim != 4:
         raise ValueError(f"Expected copy_logits [B, T-1, L, L], got {tuple(copy_logits.shape)}")
     if frames.ndim != 3:
@@ -106,13 +75,7 @@ def vocab_loss(
     frames: torch.Tensor,
     start_t: int = 0,
 ) -> torch.Tensor:
-    """Standard cross-entropy loss for fixed-vocabulary models (M0a).
-
-    Args:
-        vocab_logits: FloatTensor[B, T-1, L, vocab_size]
-        frames: LongTensor[B, T, L]
-        start_t: First transition index t to include in loss.
-    """
+    """Standard cross-entropy loss for fixed-vocabulary models (M0a)."""
     logits_slice = vocab_logits[:, start_t:].float()
     tgt = frames[:, start_t + 1 : start_t + 1 + logits_slice.shape[1]]
     return F.cross_entropy(logits_slice.reshape(-1, logits_slice.shape[-1]), tgt.reshape(-1))
@@ -123,14 +86,8 @@ def copy_predict_probs(
     frames_t: torch.Tensor,
     vocab_size: int = VOCAB_SIZE,
 ) -> torch.Tensor:
-    """Scatter copy-pointer probabilities onto symbol identities at frame t.
-
-    Supports both single-step inputs:
-        copy_logits: [B, L, L], frames_t: [B, L] -> returns [B, L, vocab_size]
-    and multi-step sequence inputs:
-        copy_logits: [B, T_s, L, L], frames_t: [B, T_s, L] -> returns [B, T_s, L, vocab_size]
-    """
-    probs_j = F.softmax(copy_logits.float(), dim=-1)  # [..., L_tgt, L_src]
+    """Scatter copy-pointer probabilities onto symbol identities at frame t."""
+    probs_j = F.softmax(copy_logits.float(), dim=-1)  # [., L_tgt, L_src]
     l_tgt = copy_logits.shape[-2]
     l_src = copy_logits.shape[-1]
     lead_shape = copy_logits.shape[:-2]
@@ -160,17 +117,12 @@ def copy_predict_tokens(
     frames_t: torch.Tensor,
     vocab_size: int = VOCAB_SIZE,
 ) -> torch.Tensor:
-    """Predict next-frame symbol IDs by maximizing marginalized symbol probability.
-
-    Supports [B, L, L] + [B, L] -> [B, L] and [B, T_s, L, L] + [B, T_s, L] -> [B, T_s, L].
-    """
+    """Predict next-frame symbol IDs by maximizing marginalized symbol probability."""
     symbol_probs = copy_predict_probs(copy_logits, frames_t, vocab_size=vocab_size)
     return symbol_probs.argmax(dim=-1)
 
 
-# ---------------------------------------------------------------------------
 # Geometry, Frozen Unit-Sphere Embeddings, and 1D RoPE (MPS-safe real ops)
-# ---------------------------------------------------------------------------
 
 
 def make_frozen_unit_embeddings(
@@ -196,13 +148,7 @@ def apply_rope_1d(
     positions: torch.Tensor,
     base: float = 500.0,
 ) -> torch.Tensor:
-    """Apply real-valued 1D Rotary Position Embedding (MPS-safe, no complex64).
-
-    Args:
-        x: FloatTensor[..., N, d_head] with even d_head.
-        positions: FloatTensor[N] of 1D coordinates.
-        base: Geometric frequency base.
-    """
+    """Apply real-valued 1D Rotary Position Embedding (MPS-safe, no complex64)."""
     d_head = x.shape[-1]
     if d_head % 2 != 0:
         raise ValueError(f"RoPE requires even head dimension, got {d_head}")
@@ -234,24 +180,11 @@ def _boundary_features(length: int, device: torch.device, dtype: torch.dtype) ->
     return torch.stack([is_left, is_right, prox_left, prox_right], dim=-1).to(dtype)
 
 
-# ---------------------------------------------------------------------------
 # Shared O(T L^2) Adjacent-Frame Relational Frontend
-# ---------------------------------------------------------------------------
 
 
 class AdjacentRelationalFrontend(nn.Module):
-    """O(T L^2) adjacent-frame symbol-invariant relational frontend.
-
-    Supports two modes for Bitter-Lesson ladder parity:
-      - mode="hard": Exact within-frame equality I[s_t[i] == s_t[j]] and
-        cross-frame equality I[s_t[i] == s_{t-1}[j]] (exact S_|Sigma| symmetry oracle).
-      - mode="soft": Abstractor / Relational Cross-Attention (Altabaa et al., ICLR 2024)
-        using frozen isotropic unit-sphere token embeddings + learned soft bilinear
-        similarity (NO hardcoded ==) over translation-equivariant abstract relational
-        basis vectors S(i - j).
-
-    Outputs h: FloatTensor[B, T, L, d_model] for arbitrary spatial length L.
-    """
+    """O(T L^2) adjacent-frame symbol-invariant relational frontend."""
 
     # Relative basis constants
     _FREQS: Tuple[float, ...] = (0.05, 0.15, 0.40, 1.00)
@@ -361,10 +294,7 @@ class AdjacentRelationalFrontend(nn.Module):
 
     @staticmethod
     def _pool_with_basis(mat: torch.Tensor, basis: torch.Tensor) -> torch.Tensor:
-        """Compute out[b, t, i, c] = sum_j mat[b, t, i, j] * basis[i, j, c] via batched GEMM.
-
-        Zero [B, T, L, L, C] allocation; purely O(B*T*L*L*C) Metal/MPS bmm.
-        """
+        """Compute out[b, t, i, c] = sum_j mat[b, t, i, j] * basis[i, j, c] via batched GEMM."""
         bsz, t_len, length, _ = mat.shape
         c_dim = basis.shape[-1]
         # [B, T, L_i, L_j] -> [L_i, B*T, L_j]
@@ -453,20 +383,11 @@ class AdjacentRelationalFrontend(nn.Module):
         return self.proj(feats)
 
 
-# ---------------------------------------------------------------------------
 # Shared Translation-Equivariant Copy/Pointer Head
-# ---------------------------------------------------------------------------
 
 
 class CopyPointerHead(nn.Module):
-    """Multi-head RoPE bilinear pointer head producing copy logits [..., L, L].
-
-    Half the heads use linear 1D RoPE (exact translation equivariance for MOVE,
-    HOP, BOUNCE, STOP) and half use exact circular-offset RoPE via a 3-shift trick
-    (length-invariant WRAP at arbitrary L=50, 100, 150, 200 without LxLxd memory).
-    Accepts 4D [B, T_s, L, d_model] or 3D [B, L, d_model] inputs, and optional
-    separate key representation h_k for dynamic-memory/EBM conditioning.
-    """
+    """Multi-head RoPE bilinear pointer head producing copy logits [., L, L]."""
 
     def __init__(self, d_model: int = 96, n_heads: int = 4) -> None:
         super().__init__()
@@ -512,7 +433,7 @@ class CopyPointerHead(nn.Module):
         h_q: torch.Tensor,
         h_k: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Compute copy logits [B, (T_s,) L, L] where [..., i, j] scores copying j -> i."""
+        """Compute copy logits [B, (T_s,) L, L] where [., i, j] scores copying j -> i."""
         squeeze_t = False
         if h_q.ndim == 3:
             h_q = h_q.unsqueeze(1)
@@ -579,9 +500,7 @@ class CopyPointerHead(nn.Module):
         return logits
 
 
-# ---------------------------------------------------------------------------
 # Factorized Axial Spatiotemporal Transformer Backbone (Causal Temporal -> Spatial)
-# ---------------------------------------------------------------------------
 
 
 class _MultiHeadRoPEAttention(nn.Module):
@@ -661,10 +580,7 @@ class _MultiHeadRoPEAttention(nn.Module):
 
 
 class AxialTransformerBlock(nn.Module):
-    """Pre-LN Axial Spatiotemporal Transformer block: Causal Temporal -> Spatial -> FFN.
-
-    Strictly causal: output at frame t depends ONLY on frames 0..t.
-    """
+    """Pre-LN Axial Spatiotemporal Transformer block: Causal Temporal -> Spatial -> FFN."""
 
     def __init__(
         self,
@@ -772,9 +688,7 @@ class CausalSpatiotemporalBackbone(nn.Module):
         return self.final_norm(h)
 
 
-# ---------------------------------------------------------------------------
 # Base Class & The 5 Static Bitter-Lesson Ladder Models
-# ---------------------------------------------------------------------------
 
 
 class _BaseStaticDynStringModel(nn.Module):
@@ -788,7 +702,7 @@ class _BaseStaticDynStringModel(nn.Module):
         self.vocab_size = vocab_size
 
     def _encode_and_predict_all(self, frames: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Return (all_logits, h_state) for every frame t in 0..T-1."""
+        """Return (all_logits, h_state) for every frame t in 0.T-1."""
         raise NotImplementedError
 
     def forward(
@@ -797,16 +711,8 @@ class _BaseStaticDynStringModel(nn.Module):
         context_len: int = 8,
         return_aux: bool = False,
     ) -> Dict[str, Any]:
-        """Causal next-frame prediction on frames: LongTensor[B, T, L].
-
-        Returns:
-            {
-                "logits": FloatTensor[B, T-1, L, V] (M0a) or [B, T-1, L, L] (copy models),
-                "aux_loss": scalar zero tensor,
-                "diagnostics": dict (empty unless return_aux=True),
-            }
-        """
-        del context_len  # Static causal models condition on full prefix 0..t
+        """Causal next-frame prediction on frames: LongTensor[B, T, L]."""
+        del context_len  # Static causal models condition on full prefix 0.t
         all_logits, h_state = self._encode_and_predict_all(frames)
         logits = all_logits[:, :-1]
         aux_loss = logits.new_zeros(())
@@ -821,11 +727,7 @@ class _BaseStaticDynStringModel(nn.Module):
 
     @torch.no_grad()
     def rollout(self, frames_ctx: torch.Tensor, steps: int) -> torch.Tensor:
-        """Autoregressively roll out `steps` future frames from frames_ctx [B, K, L].
-
-        Returns:
-            LongTensor[B, steps, L]
-        """
+        """Autoregressively roll out `steps` future frames from frames_ctx [B, K, L]."""
         cur = frames_ctx.long()
         preds = []
         for _ in range(steps):
@@ -1048,9 +950,7 @@ class M1HardRelational(_RelationalStaticTransformer):
         )
 
 
-# ---------------------------------------------------------------------------
 # Factory & Parameter Counter
-# ---------------------------------------------------------------------------
 
 
 def build_static_model(
@@ -1060,10 +960,7 @@ def build_static_model(
     n_heads: int = 4,
     vocab_size: int = VOCAB_SIZE,
 ) -> _BaseStaticDynStringModel:
-    """Build one of the 5 Bitter-Lesson static models.
-
-    Supported names: ["M0a", "M0b", "M0c", "M1-Soft", "M1-Hard"].
-    """
+    """Build one of the 5 Bitter-Lesson static models."""
     key = name.strip()
     if key == "M0a":
         return M0aVocabTransformer(

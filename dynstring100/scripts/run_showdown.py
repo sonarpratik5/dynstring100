@@ -1,32 +1,4 @@
-"""Decisive 3-Seed V2 Showdown on Colab L4 GPU (All Soft Bitter-Lesson Frontend).
-
-Trains and evaluates 3 seeds [42, 43, 44] x 3 models on `train_T2_c1` (800 steps @ B=32):
-  1. M2b_soft          (native Huber-Yaad, alpha_min=0.0)
-  2. M2b_soft_floor    (matched-retention Huber-Yaad control, alpha_min=0.5)
-  3. M4-EYaad-v2_soft  (fixed dual-energy + 2-step shared-latent E_2step, alpha_min=0.5,
-                        train-alphabet AB/CD quantile calibration ONLY — zero test tuning!)
-
-Evaluates on unseen XY (eval_n=96, mixed sparse w=1 + balanced w=50):
-  - Clean XY (Sparse, Balanced, H=8 Rollout) + learned alpha_mean
-  - g6 Immediate-Lag Teleport Glitch (t8 Lag-0, t9, rollout)
-  - Shift+Glitch Collision (t13..15 post-shift, t18 Lag-0 post-glitch)
-  - Matched-Displacement Suite:
-      * MD-Glitch-Frame (i): frame 6 shifted +d -> transitions 5->6 (k=3) & 6->7 (k=1), resumes k=2
-      * MD-Glitch-Jump (ii): 5->6 (k=3), 6->7..15 continues k=2 from perturbed p_6
-      * MD-Shift: identical 0..6 prefix (k=2 then 5->6 k=3), persistently k=3 for t>=5
-    Reports (MD-Jump t7, MD-Shift t7) transparently as the information-theoretic trade-off pair,
-    and post-divergence metrics (t8, t9, rollout, recovery) as the true discriminators.
-  - Long Multi-Shift Stream (T=200 Q4 & mean recovery)
-  - B4-Stride & B4-Boundary recovery
-  - C1 Quirk Leakage ΔP(77|42)
-  - 3-Seed M4-EYaad-v2_soft Gate Ablation (A: Full, B: 2-Step Only, C: 1-Step Only, D: Pure Cauchy)
-    + per-event trigger firing rates.
-
-Outputs:
-  - results/v2_showdown_results.json
-  - results/fig5_v2_showdown.png
-  - results/checkpoints_v2/<model>_s<seed>.pt
-"""
+"""Train and evaluate the DynString-100 V2 dynamic memory showdown."""
 
 from __future__ import annotations
 
@@ -46,7 +18,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from data import (
+from dynstring100.data import (
     DEFAULT_K,
     DEFAULT_L,
     OOD_XY,
@@ -56,7 +28,7 @@ from data import (
     sample_batch,
     step_wrap,
 )
-from eval_step1a import (
+from dynstring100.eval.step1a import (
     evaluate_immediate_glitch,
     evaluate_long_multishift,
     evaluate_shift_glitch_collision,
@@ -64,7 +36,7 @@ from eval_step1a import (
     sample_long_multishift_batches,
     sample_shift_glitch_collision_batches,
 )
-from eval_suites import (
+from dynstring100.eval.suites import (
     _needs_grad_at_eval,
     build_suite_a_cache,
     build_suite_b_cache,
@@ -74,20 +46,19 @@ from eval_suites import (
     evaluate_standard_split,
     predict_probs_and_tokens,
 )
-from models_dynamic import M4EYaadV2, build_dynamic_model, count_parameters
-from models_static import marginalized_copy_loss
+from dynstring100.models.dynamic import M4EYaadV2, build_dynamic_model, count_parameters
+from dynstring100.models.static import marginalized_copy_loss
 
 
-ROOT_DIR = Path(__file__).resolve().parent
-RESULTS_DIR = ROOT_DIR / "results"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+RESULTS_DIR = REPO_ROOT / "results"
+FIGURES_DIR = RESULTS_DIR / "figures"
 CKPT_V2_DIR = RESULTS_DIR / "checkpoints_v2"
 OUT_JSON = RESULTS_DIR / "v2_showdown_results.json"
-OUT_FIG = RESULTS_DIR / "fig5_v2_showdown.png"
+OUT_FIG = FIGURES_DIR / "fig5_v2_showdown.png"
 
 
-# ---------------------------------------------------------------------------
 # Device & Seeding Helpers
-# ---------------------------------------------------------------------------
 
 
 def get_device(prefer: str = "auto") -> torch.device:
@@ -121,9 +92,7 @@ def _clear(device: torch.device) -> None:
         torch.mps.empty_cache()
 
 
-# ---------------------------------------------------------------------------
 # NEW: Matched-Displacement Suite (Unseen XY, Mixed Sparse + Balanced)
-# ---------------------------------------------------------------------------
 
 
 def sample_matched_displacement_suites(
@@ -135,24 +104,7 @@ def sample_matched_displacement_suites(
     T: int = 16,
     pert_t: int = 5,
 ) -> Dict[str, List[Dict[str, Any]]]:
-    """Generate paired Matched-Displacement suites sharing identical 0..6 prefixes!
-
-    For every episode b:
-      - Common prefix t=0..5: WRAP with HOP(2), random direction d in {-1,+1}, random pos0,
-        mixed width w in {1, 50} on unseen XY.
-      - Transition 5->6 (tr=5): HOP(3) (`p_6 = p_5 + 3*d mod L`) in ALL THREE suites!
-        (Notice: at t=6, MD-Glitch-Frame, MD-Glitch-Jump, and MD-Shift have IDENTICAL frames 0..6!)
-      - Divergence at t>=7:
-        * `md_glitch_frame` (Variant i — frame corruption s -> s+1 -> s-1 -> s):
-            Frame 6 was displaced +d from clean p6_clean = p_5 + 2*d; frame 7 snaps back to
-            clean p_7 = p_5 + 4*d (so 6->7 is HOP(1)), and frames 7..15 continue clean HOP(2).
-            Clean ground truth frames_clean has uncorrupted HOP(2) throughout.
-        * `md_glitch_jump` (Variant ii — 1-step jump, lawful HOP(2) continuation):
-            Frame 6 is at p_6 = p_5 + 3*d, and frames 7..15 continue HOP(2) from p_6
-            (so 6->7 is HOP(2), 7->8 is HOP(2), ...).
-        * `md_shift` (Persistent stride shift HOP(2) -> HOP(3) at t=5):
-            Transitions 5->6, 6->7, ..., 14->15 are ALL HOP(3) (obs_t = 5).
-    """
+    """Generate paired Matched-Displacement suites sharing identical 0.6 prefixes."""
     rng = np.random.default_rng(seed)
     suites: Dict[str, List[Dict[str, Any]]] = {
         "md_glitch_frame": [],
@@ -186,14 +138,14 @@ def sample_matched_displacement_suites(
             pos_gf = list(pos_clean)
             pos_gf[pert_t + 1] = p6_pert
 
-            # (ii) MD-Glitch-Jump: 5->6 is k=3, then 6->7..15 is k=2 from p6_pert
+            # (ii) MD-Glitch-Jump: 5->6 is k=3, then 6->7.15 is k=2 from p6_pert
             pos_gj = list(pos_clean[: pert_t + 1]) + [p6_pert]
             p = p6_pert
             for _ in range(T - (pert_t + 2)):
                 p, _ = step_wrap(p, d, 2, length)
                 pos_gj.append(p)
 
-            # (iii) MD-Shift: 0..5 is k=2, 5->6..14->15 is k=3 (persistent shift at obs_t=5)
+            # (iii) MD-Shift: 0.5 is k=2, 5->6.14->15 is k=3 (persistent shift at obs_t=5)
             pos_sh = list(pos_clean[: pert_t + 1]) + [p6_pert]
             p = p6_pert
             for _ in range(T - (pert_t + 2)):
@@ -206,7 +158,7 @@ def sample_matched_displacement_suites(
             fr_gj, mk_gj = _frames_and_masks_from_positions(pos_gj, width, length, alphabet)
             fr_sh, mk_sh = _frames_and_masks_from_positions(pos_sh, width, length, alphabet)
 
-            # Verify identical 0..6 prefixes!
+            # Verify identical 0.6 prefixes.
             assert np.array_equal(fr_gf[: pert_t + 2], fr_gj[: pert_t + 2])
             assert np.array_equal(fr_gf[: pert_t + 2], fr_sh[: pert_t + 2])
 
@@ -276,7 +228,7 @@ def evaluate_matched_displacement(
         with torch.no_grad():
             _, preds = predict_probs_and_tokens(model, logits, frames[:, :-1])
             ex = (preds == f_clean[:, 1:]).all(dim=-1).float().cpu().numpy()
-            gf_t8.extend(ex[:, 7].tolist())   # predicts frame 8 from clean frame 7 (Lag-0 post-divergence!)
+            gf_t8.extend(ex[:, 7].tolist())   # predicts frame 8 from clean frame 7 (Lag-0 post-divergence.)
             gf_t9.extend(ex[:, 8].tolist())   # predicts frame 9
             gf_t10.extend(ex[:, 9].tolist())  # predicts frame 10
         if do_rollout:
@@ -286,7 +238,7 @@ def evaluate_matched_displacement(
                 ro_ex = (ro == f_clean[:, K:]).all(dim=-1).float().cpu().numpy()
                 gf_ro.extend(ro_ex.mean(axis=-1).tolist())
 
-    # 2. MD-Glitch-Jump (5->6 is k=3, 6->7..15 is k=2 from p6)
+    # 2. MD-Glitch-Jump (5->6 is k=3, 6->7.15 is k=2 from p6)
     gj_t7, gj_t8, gj_t9, gj_ro = [], [], [], []
     for batch in md_suites["md_glitch_jump"]:
         frames = batch["frames"]
@@ -297,7 +249,7 @@ def evaluate_matched_displacement(
         with torch.no_grad():
             _, preds = predict_probs_and_tokens(model, logits, frames[:, :-1])
             ex = (preds == frames[:, 1:]).all(dim=-1).float().cpu().numpy()
-            gj_t7.extend(ex[:, 6].tolist())  # trade-off partner of MD-Shift t7 (identical prefix 0..6!)
+            gj_t7.extend(ex[:, 6].tolist())  # trade-off partner of MD-Shift t7 (identical prefix 0.6.)
             gj_t8.extend(ex[:, 7].tolist())  # post-divergence lag-1 (after seeing 6->7 return to k=2)
             gj_t9.extend(ex[:, 8].tolist())  # post-divergence lag-2
         if do_rollout:
@@ -307,7 +259,7 @@ def evaluate_matched_displacement(
                 ro_ex = (ro == frames[:, K:]).all(dim=-1).float().cpu().numpy()
                 gj_ro.extend(ro_ex.mean(axis=-1).tolist())
 
-    # 3. MD-Shift (persistent HOP(2)->HOP(3) at obs_t=5; identical 0..6 prefix!)
+    # 3. MD-Shift (persistent HOP(2)->HOP(3) at obs_t=5; identical 0.6 prefix.)
     sh_t7, sh_t8, sh_t9, sh_post_t8_15, sh_rec = [], [], [], [], []
     for batch in md_suites["md_shift"]:
         frames = batch["frames"]
@@ -318,13 +270,13 @@ def evaluate_matched_displacement(
             _, preds = predict_probs_and_tokens(model, logits, frames[:, :-1])
             ex = (preds == frames[:, 1:]).all(dim=-1).float().cpu().numpy()  # [B, 15]
             sh_t7.extend(ex[:, 6].tolist())  # lag-1 after obs_t=5 (trade-off partner of MD-Jump t7)
-            sh_t8.extend(ex[:, 7].tolist())  # lag-2 immediately after 2nd HOP(3) step 6->7!
+            sh_t8.extend(ex[:, 7].tolist())  # lag-2 immediately after 2nd HOP(3) step 6->7.
             sh_t9.extend(ex[:, 8].tolist())  # lag-3
             sh_post_t8_15.extend(ex[:, 7:].mean(axis=-1).tolist())
             bsz, t_tr = ex.shape
             for b in range(bsz):
                 ot = 5
-                max_avail = (t_tr - 1) - ot  # 9 lags: d=1..9 (t=6..14)
+                max_avail = (t_tr - 1) - ot  # 9 lags: d=1.9 (t=6.14)
                 rec = None
                 for d in range(1, max_avail + 1):
                     t = ot + d
@@ -358,9 +310,7 @@ def evaluate_matched_displacement(
     return out
 
 
-# ---------------------------------------------------------------------------
 # Learned Alpha Probe & M4-v2 Trigger Diagnostics / Gate Ablation
-# ---------------------------------------------------------------------------
 
 
 def probe_clean_alpha(model: nn.Module, xy_batches: List[Dict[str, Any]]) -> Dict[str, float]:
@@ -446,7 +396,8 @@ def run_m4v2_gate_ablation(
     device: torch.device,
 ) -> Dict[str, Any]:
     """Run 4-mode gate ablation (A: Full, B: 2-Step Only, C: 1-Step Only, D: Pure Cauchy)
-    at train-calibrated thresholds + exact per-event trigger firing diagnostics on Mode A."""
+    at train-calibrated thresholds + exact per-event trigger firing diagnostics on Mode A.
+    """
     gate_specs = [
         ("A_full_v2", dict(use_elaw1=True, use_e2step=True, use_cauchy=True, elaw1_boundary_only=True)),
         ("B_2step_only", dict(use_elaw1=False, use_e2step=True, use_cauchy=True, elaw1_boundary_only=True)),
@@ -505,9 +456,7 @@ def run_m4v2_gate_ablation(
     return {"modes": modes_out, "trigger_diagnostics_A": trigger_diag}
 
 
-# ---------------------------------------------------------------------------
 # Training Loop (800 steps @ B=32, lr=2e-3, wd=1e-2)
-# ---------------------------------------------------------------------------
 
 
 def train_single_run(
@@ -581,9 +530,7 @@ def train_single_run(
     return model, float(train_sec), info
 
 
-# ---------------------------------------------------------------------------
 # Summary Aggregation (Mean ± Std + Paired Per-Seed Deltas)
-# ---------------------------------------------------------------------------
 
 
 KEY_SUMMARY_METRICS: List[Tuple[str, Any, bool]] = [
@@ -687,9 +634,7 @@ def summarize_showdown(per_seed: Dict[str, Dict[str, Any]], seeds: Sequence[int]
     }
 
 
-# ---------------------------------------------------------------------------
 # Publication Figure 5: 3-Seed V2 Showdown (Mean ± Std Error Bars)
-# ---------------------------------------------------------------------------
 
 
 def plot_fig5_v2_showdown(results: Dict[str, Any], out_path: Path) -> None:
@@ -719,7 +664,7 @@ def plot_fig5_v2_showdown(results: Dict[str, Any], out_path: Path) -> None:
         ("M4-EYaad-v2_soft", "M4-EYaad-v2_soft (α_min=0.5)", "#2B7A3E"),
     ]
 
-    # --- Panel A: Core 3-Seed Showdown ---
+    # Panel A: Core 3-Seed Showdown
     ax = axes[0, 0]
     m_a = [
         ("xy_rollout", "XY\nH=8 Ro"),
@@ -746,7 +691,7 @@ def plot_fig5_v2_showdown(results: Dict[str, Any], out_path: Path) -> None:
     ax.set_title("A. 3-Seed Core Showdown (All Soft Frontend, Zero Hardcoded ==)")
     ax.legend(loc="lower right", fontsize=8.0, frameon=True, framealpha=0.92)
 
-    # --- Panel B: Matched-Displacement Showdown (Jump Size Eliminated!) ---
+    # Panel B: Matched-Displacement Showdown (Jump Size Eliminated.)
     ax = axes[0, 1]
     m_b = [
         ("md_glitch_frame_t8", "MD-G Frame\nt8 (Lag-0)"),
@@ -773,7 +718,7 @@ def plot_fig5_v2_showdown(results: Dict[str, Any], out_path: Path) -> None:
     ax.set_title("B. Matched-Displacement Suite (*t7 sum ≤ 100% by info theory)")
     ax.legend(loc="upper right", fontsize=7.8, frameon=True, framealpha=0.92)
 
-    # --- Panel C: 3-Seed M4-EYaad-v2_soft Gate Ablation ---
+    # Panel C: 3-Seed M4-EYaad-v2_soft Gate Ablation
     ax = axes[1, 0]
     g_order = [
         ("A_full_v2", "A: Full\nM4-v2"),
@@ -802,7 +747,7 @@ def plot_fig5_v2_showdown(results: Dict[str, Any], out_path: Path) -> None:
     ax.set_title("C. M4-EYaad-v2_soft Gate Ablation (Train-Calibrated Thresholds)")
     ax.legend(loc="upper right", ncol=2, fontsize=7.5, frameon=True, framealpha=0.92)
 
-    # --- Panel D: M4-EYaad-v2_soft Trigger Firing X-Ray ---
+    # Panel D: M4-EYaad-v2_soft Trigger Firing X-Ray
     ax = axes[1, 1]
     t_events = [
         ("clean_steps", "Clean\nSteps"),
@@ -836,9 +781,7 @@ def plot_fig5_v2_showdown(results: Dict[str, Any], out_path: Path) -> None:
     plt.close(fig)
 
 
-# ---------------------------------------------------------------------------
 # Main Showdown Runner
-# ---------------------------------------------------------------------------
 
 
 def main() -> None:
@@ -874,7 +817,7 @@ def main() -> None:
     per_seed: Dict[str, Dict[str, Any]] = {mk: {} for mk in model_keys}
 
     for seed in args.seeds:
-        # Held-out train-alphabet (AB/CD) calibration batches — ZERO XY / ZERO test peeking!
+        # Held-out train-alphabet (AB/CD) calibration batches — ZERO XY / ZERO test peeking.
         rng_cal = np.random.default_rng(90000 + seed)
         cal_batches = [
             sample_batch(32, split="train_T2", width_mode="mixed", rng=rng_cal, device=device)

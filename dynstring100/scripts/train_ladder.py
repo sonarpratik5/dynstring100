@@ -1,14 +1,4 @@
-"""MPS-accelerated training and experiment runner for DynString-100.
-
-Supports modular execution:
-  --mode benchmark-static   : 50-step MPS speed benchmark on Track 1 static models
-  --mode benchmark-dynamic  : 50-step MPS speed benchmark on Track 2 dynamic models
-  --mode track1             : Run Track 1 Bitter-Lesson Ladder + T3 diversity + WD=0 transience
-  --mode track2             : Run Track 2 Dynamic Memory, COMET JEPA-EBM, and E-Yaad (Hard & Soft)
-  --mode pareto-diag        : Run C2-vs-B4 Pareto sweeps + M3/M4 representation diagnostics on saved checkpoints
-  --mode plot               : Generate fig1, fig2, fig3 from results/metrics.json
-  --mode all                : Run full pipeline end-to-end
-"""
+"""Train and evaluate the DynString-100 static and dynamic model ladder."""
 
 from __future__ import annotations
 
@@ -25,8 +15,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from data import DEFAULT_K, sample_batch
-from eval_suites import (
+from dynstring100.data import DEFAULT_K, sample_batch
+from dynstring100.eval.suites import (
     _eval_pareto_point,
     build_suite_a_cache,
     build_suite_b_cache,
@@ -38,24 +28,23 @@ from eval_suites import (
     sweep_m2b_pareto,
     sweep_m4_eyaa_pareto,
 )
-from models_static import (
+from dynstring100.models.static import (
     build_static_model,
     count_parameters,
     marginalized_copy_loss,
     vocab_loss,
 )
-from plot_results import generate_all_plots
+from dynstring100.scripts.plot import generate_all_plots
 
 
-ROOT_DIR = Path(__file__).resolve().parent
-RESULTS_DIR = ROOT_DIR / "results"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+RESULTS_DIR = REPO_ROOT / "results"
+FIGURES_DIR = RESULTS_DIR / "figures"
 CKPT_DIR = RESULTS_DIR / "checkpoints"
 METRICS_PATH = RESULTS_DIR / "metrics.json"
 
 
-# ---------------------------------------------------------------------------
 # Device, Seeding, & Atomic JSON Helpers
-# ---------------------------------------------------------------------------
 
 
 def get_device(prefer: str = "auto") -> torch.device:
@@ -109,9 +98,7 @@ def save_metrics(metrics: Dict[str, Any], path: Path = METRICS_PATH) -> None:
     tmp.replace(path)
 
 
-# ---------------------------------------------------------------------------
 # Model Factory Wrapper & Training Loop
-# ---------------------------------------------------------------------------
 
 
 def build_any_model(
@@ -130,7 +117,7 @@ def build_any_model(
             n_heads=n_heads,
         )
     # Import dynamic models lazily so Track 1 never depends on models_dynamic.py
-    from models_dynamic import build_dynamic_model
+    from dynstring100.models.dynamic import build_dynamic_model
 
     return build_dynamic_model(
         model_name,
@@ -286,9 +273,7 @@ def _build_quick_eval_cache(device: torch.device, n_ep: int = 32, batch_size: in
     }
 
 
-# ---------------------------------------------------------------------------
 # 50-Step M5 MPS Benchmarks
-# ---------------------------------------------------------------------------
 
 
 def run_benchmark(
@@ -345,9 +330,7 @@ def run_benchmark(
     return results
 
 
-# ---------------------------------------------------------------------------
 # Track 1: Bitter-Lesson Ladder + T3 Diversity + WD Transience
-# ---------------------------------------------------------------------------
 
 
 def run_track1(
@@ -466,9 +449,7 @@ def run_track1(
         _clear_device_cache(device)
 
 
-# ---------------------------------------------------------------------------
 # Track 2: Dynamic Memory, COMET JEPA-EBM & Hybrid E-Yaad
-# ---------------------------------------------------------------------------
 
 
 def run_track2(
@@ -596,9 +577,7 @@ def run_track2(
         _clear_device_cache(device)
 
 
-# ---------------------------------------------------------------------------
 # Pareto Sweeps & Diagnostics on Frozen Checkpoints
-# ---------------------------------------------------------------------------
 
 
 def run_pareto_and_diagnostics(device: torch.device, eval_n: int = 64) -> None:
@@ -700,9 +679,7 @@ def run_pareto_and_diagnostics(device: torch.device, eval_n: int = 64) -> None:
     save_metrics(metrics)
 
 
-# ---------------------------------------------------------------------------
 # CLI Entrypoint
-# ---------------------------------------------------------------------------
 
 
 def main() -> None:
@@ -784,7 +761,7 @@ def main() -> None:
         run_pareto_and_diagnostics(device=device, eval_n=args.eval_n)
 
     if args.mode in ("plot", "all"):
-        paths = generate_all_plots(METRICS_PATH, RESULTS_DIR)
+        paths = generate_all_plots(METRICS_PATH, FIGURES_DIR)
         for p in paths:
             print(f"Generated plot: {p}", flush=True)
 

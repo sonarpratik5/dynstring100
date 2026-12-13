@@ -1,28 +1,4 @@
-"""Option 1: Continuous Velocity Extrapolation (k=4, 6, 7, 8, 10) + Freeze-and-Confirm at Unseen Speeds.
-
-Trains and evaluates 3 seeds [42, 43, 44] x 5 models on `train_T2_c1` (AB/CD, ONLY k in {1,2,3,5},
-BOUNCE ONLY k in {1,2}; trained strictly with marginalized_copy_loss, ZERO velocity/boundary labels):
-  1. Vel-Markov1       (3 params: zero-learning Markov-1 velocity baseline, #95)
-  2. M1-Soft-Vel       (Static sliding-window Transformer + Continuous Velocity Head)
-  3. M2b-Vel           (Huber-Yaad continuous fast-weight memory, alpha_min=0.0)
-  4. M2b-ResGate-Vel   (Zero-EBM Freeze-and-Confirm, alpha_min=0.5, AB/CD calibrated)
-  5. M4-EYaad-Vel      (Continuous-Velocity JEPA-EBM + Freeze-and-Confirm, AB/CD calibrated)
-
-Evaluation Suites (ALL on unseen XY, mixed sparse w=1 + 50/50 balanced w=50, eval_n=96):
-  - Suite V1: Full Speed Extrapolation Curve k in {1, 2, 3, 5, 4, 6, 7, 8, 10} (sparse vs balanced, exact & H=8 rollout)
-  - Suite V2: Zero-Shot Compositional Unseen Speed + BOUNCE (k in {6, 7, 8} on XY)
-  - Suite V3: Mid-Stream Shift INTO Unseen Speed (HOP(2)->HOP(7) & HOP(3)->HOP(8) at t=12)
-  - Suite V4: Immediate-Lag Glitches AT Unseen Speed k=7:
-      * g6-OOD Teleport Glitch (stratified by |Delta| <= 20 vs |Delta| > 20 + v_obs/c_peak logging)
-      * MD-Glitch-OOD (k=7 -> 1-frame k=8/k=6 perturbation -> k=7)
-      * MD-Shift-OOD (identical 0..6 prefix -> persistent k=8)
-  - Suite V5: Long Multi-Shift Unseen-Speed Stream (T=128 across {2, 7, 3, 8, 6}) + C1 Quirk Leakage + Trigger X-Ray
-
-Outputs:
-  - results/vel_extrap_results.json
-  - results/fig7_vel_extrap.png
-  - results/checkpoints_vel/<model>_s<seed>.pt
-"""
+"""Train, evaluate, and plot continuous-velocity extrapolation models on DynString-100."""
 
 from __future__ import annotations
 
@@ -42,7 +18,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from data import (
+from dynstring100.data import (
     DEFAULT_K,
     DEFAULT_L,
     OOD_XY,
@@ -57,11 +33,11 @@ from data import (
     step_state,
     step_wrap,
 )
-from eval_step1a import (
+from dynstring100.eval.step1a import (
     eval_long_stream_from_logits,
     evaluate_immediate_glitch,
 )
-from eval_suites import (
+from dynstring100.eval.suites import (
     _needs_grad_at_eval,
     build_suite_c_cache,
     evaluate_b4_split,
@@ -69,13 +45,13 @@ from eval_suites import (
     evaluate_standard_split,
     predict_probs_and_tokens,
 )
-from models_static import count_parameters, marginalized_copy_loss
-from models_velocity import (
+from dynstring100.models.static import count_parameters, marginalized_copy_loss
+from dynstring100.models.velocity import (
     M2bResGateVel,
     M4EYaadVel,
     build_velocity_model,
 )
-from run_v2_showdown import (
+from dynstring100.scripts.run_showdown import (
     _clear,
     _sync,
     get_device,
@@ -83,12 +59,13 @@ from run_v2_showdown import (
 )
 
 
-ROOT_DIR = Path(__file__).resolve().parent
-RESULTS_DIR = ROOT_DIR / "results"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+RESULTS_DIR = REPO_ROOT / "results"
+FIGURES_DIR = RESULTS_DIR / "figures"
 CKPT_VEL_DIR = RESULTS_DIR / "checkpoints_vel"
 METRICS_JSON = RESULTS_DIR / "metrics.json"
-OUT_JSON = RESULTS_DIR / "vel_extrap_results.json"
-OUT_FIG = RESULTS_DIR / "fig7_vel_extrap.png"
+OUT_JSON = RESULTS_DIR / "vel_extrap_v2_results.json"
+OUT_FIG = FIGURES_DIR / "fig7_vel_extrap_v2.png"
 
 VEL_MODELS = [
     "Vel-Markov1",
@@ -99,14 +76,24 @@ VEL_MODELS = [
 ]
 
 
-# ---------------------------------------------------------------------------
-# Pre-Flight Training Data Integrity Audit (ZERO k in {4, 6, 7, 8, 10} or XY!)
-# ---------------------------------------------------------------------------
+# Pre-Flight Training Data Integrity Audit (ZERO k in {4, 6, 7, 8, 10} or XY.)
 
 
-def audit_training_data_no_extrap_leak(n_check: int = 1024, seed: int = 999) -> Dict[str, Any]:
+def audit_training_data_no_extrap_leak(
+    n_check: int = 1024,
+    seed: int = 999,
+    train_t: int = 16,
+) -> Dict[str, Any]:
     rng = np.random.default_rng(seed)
-    b = sample_batch(n_check, split="train_T2_c1", width_mode="mixed", rng=rng, device="cpu")
+    horizon = max(1, int(train_t) - DEFAULT_K)
+    b = sample_batch(
+        n_check,
+        split="train_T2_c1",
+        width_mode="mixed",
+        horizon=horizon,
+        rng=rng,
+        device="cpu",
+    )
     meta = b["meta"]
     seen_strides = sorted({int(m["stride"]) for m in meta})
     bounce_strides = sorted({int(m["stride"]) for m in meta if m["boundary"] == "BOUNCE"})
@@ -115,8 +102,10 @@ def audit_training_data_no_extrap_leak(n_check: int = 1024, seed: int = 999) -> 
     assert set(seen_strides).isdisjoint(forbidden_k), f"Forbidden strides in train: {seen_strides}"
     assert set(bounce_strides) <= {1, 2}, f"Unexpected BOUNCE strides in train: {bounce_strides}"
     assert tuple(OOD_XY[0]) not in seen_alphas, f"XY leaked into train alphabets: {seen_alphas}"
+    assert int(b["frames"].shape[1]) == DEFAULT_K + horizon, f"Unexpected train_t={b['frames'].shape[1]}"
     return {
         "n_checked": n_check,
+        "train_t": int(b["frames"].shape[1]),
         "train_strides": seen_strides,
         "train_bounce_strides": bounce_strides,
         "train_alphabets": [list(a) for a in seen_alphas],
@@ -125,9 +114,7 @@ def audit_training_data_no_extrap_leak(n_check: int = 1024, seed: int = 999) -> 
     }
 
 
-# ---------------------------------------------------------------------------
 # Suite V1–V5 Generators (ALL on Unseen XY, Mixed Sparse + 50/50 Balanced)
-# ---------------------------------------------------------------------------
 
 
 def _sample_rule_batches(
@@ -237,14 +224,7 @@ def sample_v4_ood_k7_suites(
     pert_t: int = 5,
     glitch_t: int = 6,
 ) -> Dict[str, List[Dict[str, Any]]]:
-    """Suite V4: Glitches & Matched-Displacement AT unseen speed k=7 on XY!
-
-    - `g6_ood_k7`: WRAP + HOP(7) with 1-frame teleport glitch at frame 6 (min_dist=15).
-      Records circular jump magnitudes `jump_5to6` and `jump_6to7` for |Delta|<=20 vs >20 stratification!
-    - `md_glitch_ood_k7`: WRAP + HOP(7) on 0..5, frame 6 displaced +d (5->6 is k=8, 6->7 is k=6),
-      resumes k=7 on 7..15.
-    - `md_shift_ood_k7_to_8`: Identical 0..6 prefix (k=7 then 5->6 is k=8), persistently k=8 for t>=5.
-    """
+    """Suite V4: Glitches & Matched-Displacement AT unseen speed k=7 on XY."""
     rng = np.random.default_rng(seed)
     out: Dict[str, List[Dict[str, Any]]] = {
         "g6_ood_k7": [],
@@ -288,7 +268,7 @@ def sample_v4_ood_k7_suites(
             pos_mg[pert_t + 1] = p6_k8
             fr_mg, mk_mg = _frames_and_masks_from_positions(pos_mg, width, length, alphabet)
 
-            # 3. md_shift_ood_k7_to_8: identical 0..6 prefix, persistently k=8 for t>=5
+            # 3. md_shift_ood_k7_to_8: identical 0.6 prefix, persistently k=8 for t>=5
             pos_ms = list(pos_clean[: pert_t + 1]) + [p6_k8]
             p = p6_k8
             for _ in range(T - (pert_t + 2)):
@@ -409,9 +389,7 @@ def sample_v5_long_unseen_stream(
     return batches
 
 
-# ---------------------------------------------------------------------------
 # Suite V4 / V5 Evaluators & Trigger + v_obs/c_peak X-Ray
-# ---------------------------------------------------------------------------
 
 
 def evaluate_v4_suites(
@@ -597,9 +575,7 @@ def collect_vel_trigger_xray(
     }
 
 
-# ---------------------------------------------------------------------------
-# Training Loop (Strictly marginalized_copy_loss on train_T2_c1, ZERO labels!)
-# ---------------------------------------------------------------------------
+# Training Loop (Strictly marginalized_copy_loss on train_T2_c1, ZERO labels.)
 
 
 def train_velocity_run(
@@ -609,12 +585,14 @@ def train_velocity_run(
     batch_size: int,
     lr: float,
     device: torch.device,
+    train_t: int = 16,
 ) -> Tuple[nn.Module, float, Dict[str, Any]]:
     seed_everything(seed)
     model = build_velocity_model(model_name).to(device).train()
     n_params = count_parameters(model)
+    horizon = max(1, int(train_t) - DEFAULT_K)
 
-    # Vel-Markov1 has only 3 scalar head params (sigma, eps, bnd_bias); still train with exact same copy loss!
+    # Vel-Markov1 has only 3 scalar head params (sigma, eps, bnd_bias); still train with exact same copy loss.
     use_steps = min(steps, 250) if model_name == "Vel-Markov1" else steps
     optimizer = torch.optim.AdamW(
         [p for p in model.parameters() if p.requires_grad],
@@ -637,10 +615,17 @@ def train_velocity_run(
     last_pred, last_aux = 0.0, 0.0
 
     for step in range(1, use_steps + 1):
-        batch = sample_batch(batch_size, split="train_T2_c1", width_mode="mixed", rng=rng, device=device)
+        batch = sample_batch(
+            batch_size,
+            split="train_T2_c1",
+            width_mode="mixed",
+            horizon=horizon,
+            rng=rng,
+            device=device,
+        )
         frames = batch["frames"]
         K = int(batch["context_len"])
-        # Leak-free contract: forward() receives ONLY `frames` and `context_len`, NEVER `meta`!
+        # Leak-free contract: forward() receives ONLY `frames` and `context_len`, NEVER `meta`.
         optimizer.zero_grad(set_to_none=True)
         out = model(frames, context_len=K, return_aux=True)
         pred_loss = marginalized_copy_loss(out["logits"], frames, start_t=2)
@@ -665,9 +650,7 @@ def train_velocity_run(
     return model, float(train_sec), {"n_params": n_params, "steps": use_steps, "final_pred_loss": last_pred, "final_aux_loss": last_aux}
 
 
-# ---------------------------------------------------------------------------
 # 3-Seed Summary Aggregation
-# ---------------------------------------------------------------------------
 
 
 def aggregate_vel_results(per_seed: Dict[str, Dict[str, Any]], seeds: Sequence[int]) -> Dict[str, Any]:
@@ -700,6 +683,8 @@ def aggregate_vel_results(per_seed: Dict[str, Dict[str, Any]], seeds: Sequence[i
             "v2_bounce_extrap_rollout": lambda r: r["v2_bounce_extrap"]["combined"]["rollout_exact_frame"],
             "v2_bounce_extrap_sparse": lambda r: r["v2_bounce_extrap"]["sparse"]["exact_frame"],
             "v2_bounce_extrap_balanced": lambda r: r["v2_bounce_extrap"]["balanced"]["exact_frame"],
+            "v2_bounce_extrap_balanced_rollout": lambda r: r["v2_bounce_extrap"]["balanced"]["rollout_exact_frame"],
+            "v2_bounce_extrap_balanced_full_exact": lambda r: r["v2_bounce_extrap"]["balanced"]["rollout_full_exact"],
             "v3_2to7_post": lambda r: r["v3_shift_2_to_7"]["post_shift_acc"],
             "v3_2to7_lag1": lambda r: r["v3_shift_2_to_7"]["lag1_acc"],
             "v3_2to7_lag2": lambda r: r["v3_shift_2_to_7"]["lag2_acc"],
@@ -746,9 +731,7 @@ def aggregate_vel_results(per_seed: Dict[str, Dict[str, Any]], seeds: Sequence[i
     return summ
 
 
-# ---------------------------------------------------------------------------
 # Publication Figure 7: Speed Extrapolation & OOD-Speed Freeze-and-Confirm
-# ---------------------------------------------------------------------------
 
 
 def plot_fig7_vel_extrap(results: Dict[str, Any], out_path: Path) -> None:
@@ -770,21 +753,21 @@ def plot_fig7_vel_extrap(results: Dict[str, Any], out_path: Path) -> None:
     fig, axes = plt.subplots(2, 2, figsize=(16.5, 9.8))
 
     styles = {
-        "Vel-Markov1": ("Vel-Markov1 (3p, Zero-Mem)", "#333333", ":", "x"),
+        "Vel-Markov1": ("Vel-Markov1 (3p, Markov)", "#333333", ":", "x"),
         "M1-Soft-Vel": ("M1-Soft-Vel (Static SW)", "#4C72B0", "--", "s"),
         "M2b-Vel": ("M2b-Vel (Huber-Yaad)", "#DD8452", "-.", "^"),
-        "M2b-ResGate-Vel": ("M2b-ResGate-Vel (Zero-EBM)", "#8172B3", "-", "D"),
-        "M4-EYaad-Vel": ("M4-EYaad-Vel (JEPA EBM)", "#2B7A3E", "-", "*"),
+        "M2b-ResGate-Vel": ("ResGate-Vel (Freeze-and-Confirm)", "#8172B3", "-", "D"),
+        "M4-EYaad-Vel": ("M4-EYaad-Vel (JEPA-EBM)", "#2B7A3E", "-", "*"),
     }
 
-    # --- Panel A: Suite V1 Full Speed Extrapolation Curve (k=1..10, H=8 Rollout) ---
+    # Panel A: Suite V1 Full Speed Extrapolation Curve (k=1.10, H=8 Rollout)
     ax = axes[0, 0]
     ks = [1, 2, 3, 4, 5, 6, 7, 8, 10]
     # Shade unseen extrapolation region k >= 6 and interp k=4
     ax.axvspan(5.5, 10.4, color="#FFE6E6", alpha=0.35, label="Unseen Extrap (k ≥ 6)")
     ax.axvline(4.0, color="#FFCC80", linestyle=":", linewidth=2.0, alpha=0.8)
 
-    # Overlay prior discrete-head M1-Soft / M4-EYaad from metrics.json (k=4 and k=6!)
+    # Overlay prior discrete-head M1-Soft / M4-EYaad from metrics.json (k=4 and k=6.)
     if METRICS_JSON.exists():
         mj = json.loads(METRICS_JSON.read_text(encoding="utf-8"))
         m1s_prev = mj.get("track2_dynamic", {}).get("M1-Soft", {}).get("eval", {})
@@ -809,7 +792,7 @@ def plot_fig7_vel_extrap(results: Dict[str, Any], out_path: Path) -> None:
     ax.set_ylim(-4, 108)
     ax.legend(loc="lower left", fontsize=7.3, ncol=2, frameon=True, framealpha=0.92)
 
-    # --- Panel B: Suites V2 & V3 (Compositional BOUNCE k=6..8 & Shift Into Unseen Speed) ---
+    # Panel B: Suites V2 & V3 (Compositional BOUNCE k=6.8 & Shift Into Unseen Speed)
     ax = axes[0, 1]
     b_metrics = [
         ("v2_bounce_extrap_exact", "V2 BOUNCE\nk=6..8 (1-step)"),
@@ -833,7 +816,7 @@ def plot_fig7_vel_extrap(results: Dict[str, Any], out_path: Path) -> None:
     ax.set_title("B. Suites V2/V3/V5: Zero-Shot BOUNCE k=6..8 & Unseen-Speed Shifts")
     ax.legend(loc="lower right", ncol=2, fontsize=7.6, frameon=True, framealpha=0.92)
 
-    # --- Panel C: Suite V4 Immediate-Lag Glitches & MD AT Unseen Speed k=7 ---
+    # Panel C: Suite V4 Immediate-Lag Glitches & MD AT Unseen Speed k=7
     ax = axes[1, 0]
     c_metrics = [
         ("v4_g6_ood_t8", "g6-OOD\nTele t8 (Lag-0)"),
@@ -856,7 +839,7 @@ def plot_fig7_vel_extrap(results: Dict[str, Any], out_path: Path) -> None:
     ax.set_title("C. Suite V4: Lag-0 Glitches & Persistence AT Unseen Speed k=7")
     ax.legend(loc="upper center", ncol=3, fontsize=7.5, frameon=True, framealpha=0.92)
 
-    # --- Panel D: Trigger Firing X-Ray at Unseen Speeds (ResGate-Vel vs M4-EYaad-Vel) ---
+    # Panel D: Trigger Firing X-Ray at Unseen Speeds (ResGate-Vel vs M4-EYaad-Vel)
     ax = axes[1, 1]
     ev_list = [
         ("clean_k7_steps", "Clean\nk=7"),
@@ -878,7 +861,7 @@ def plot_fig7_vel_extrap(results: Dict[str, Any], out_path: Path) -> None:
     m4_fl = [m4_tx[e]["frac_flush"]["mean"] * 100.0 for e, _ in ev_list]
     m4_fls = [m4_tx[e]["frac_flush"]["std"] * 100.0 for e, _ in ev_list]
 
-    ax.bar(xd - wd, rg_fl, yerr=rg_fs, capsize=2.5, width=wd, label="M2b-ResGate-Vel Flush (%)", color="#8172B3")
+    ax.bar(xd - wd, rg_fl, yerr=rg_fs, capsize=2.5, width=wd, label="ResGate-Vel Flush (%)", color="#8172B3")
     ax.bar(xd, m4_e2, yerr=m4_e2s, capsize=2.5, width=wd, label="M4-EYaad-Vel E_2step Flush (%)", color="#4C72B0")
     ax.bar(xd + wd, m4_fl, yerr=m4_fls, capsize=2.5, width=wd, label="M4-EYaad-Vel Total Flush (%)", color="#2B7A3E")
     ax.set_xticks(xd)
@@ -888,15 +871,13 @@ def plot_fig7_vel_extrap(results: Dict[str, Any], out_path: Path) -> None:
     ax.set_title("D. OOD-Speed Trigger Selectivity: ResGate-Vel vs. M4-EYaad-Vel")
     ax.legend(loc="upper left", fontsize=7.6, frameon=True, framealpha=0.92)
 
-    fig.suptitle("DynString-100 Option 1: Continuous Velocity Extrapolation (k=4..10) + Freeze-and-Confirm at Unseen Speeds", fontsize=13, fontweight="bold", y=1.01)
+    fig.suptitle("DynString-100: Continuous Velocity Extrapolation (k=4..10) & Freeze-and-Confirm at Unseen Speeds", fontsize=13, fontweight="bold", y=1.01)
     plt.tight_layout()
     fig.savefig(out_path, bbox_inches="tight")
     plt.close(fig)
 
 
-# ---------------------------------------------------------------------------
 # Main Runner
-# ---------------------------------------------------------------------------
 
 
 def main() -> None:
@@ -906,8 +887,21 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=2.5e-3)
     parser.add_argument("--eval-n", type=int, default=96)
+    parser.add_argument("--train-t", type=int, default=16, help="Training episode length T (use 64 for V2 BOUNCE multi-wall retention).")
     parser.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44])
+    parser.add_argument("--models", type=str, nargs="+", default=list(VEL_MODELS))
+    parser.add_argument("--out-json", type=Path, default=OUT_JSON)
+    parser.add_argument("--out-fig", type=Path, default=OUT_FIG)
+    parser.add_argument("--ckpt-dir", type=Path, default=CKPT_VEL_DIR)
+    parser.add_argument("--plot-only", action="store_true", help="Re-render figure from --out-json without training.")
     args = parser.parse_args()
+
+    if args.plot_only:
+        data = json.loads(args.out_json.read_text(encoding="utf-8"))
+        args.out_fig.parent.mkdir(parents=True, exist_ok=True)
+        plot_fig7_vel_extrap(data, args.out_fig)
+        print(f"Saved {args.out_fig}")
+        return
 
     device = get_device(args.device)
     if device.type == "cuda":
@@ -915,11 +909,11 @@ def main() -> None:
         torch.backends.cudnn.allow_tf32 = True
 
     t_global = time.perf_counter()
-    CKPT_VEL_DIR.mkdir(parents=True, exist_ok=True)
-    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    args.ckpt_dir.mkdir(parents=True, exist_ok=True)
+    args.out_json.parent.mkdir(parents=True, exist_ok=True)
 
-    train_audit = audit_training_data_no_extrap_leak(1024)
-    print(f"=== DynString-100 Option 1 Velocity Extrapolation | device={device} | steps={args.steps} B={args.batch_size} eval_n={args.eval_n} ===", flush=True)
+    train_audit = audit_training_data_no_extrap_leak(1024, train_t=args.train_t)
+    print(f"=== DynString-100 Option 1 Velocity Extrapolation | device={device} | steps={args.steps} B={args.batch_size} T_train={args.train_t} eval_n={args.eval_n} ===", flush=True)
     print(f"[Train Audit] {train_audit}", flush=True)
 
     # Pre-generate all deterministic unseen-XY suites ONCE
@@ -940,7 +934,8 @@ def main() -> None:
     v5_long128 = sample_v5_long_unseen_stream(T=128, n_episodes=args.eval_n, batch_size=16, seed=75128, device=device)
     suite_c_cache = build_suite_c_cache(args.eval_n, batch_size=32, device=device, base_seed=30000)
 
-    per_seed: Dict[str, Dict[str, Any]] = {m: {} for m in VEL_MODELS}
+    run_models = list(args.models)
+    per_seed: Dict[str, Dict[str, Any]] = {m: {} for m in run_models}
 
     for seed in args.seeds:
         rng_cal = np.random.default_rng(95000 + seed)
@@ -949,8 +944,8 @@ def main() -> None:
             for _ in range(4)
         ]
 
-        for mname in VEL_MODELS:
-            print(f"\n>>> Training {mname} (seed={seed})...", flush=True)
+        for mname in run_models:
+            print(f"\n>>> Training {mname} (seed={seed}, T_train={args.train_t})...", flush=True)
             model, train_sec, tinfo = train_velocity_run(
                 model_name=mname,
                 seed=seed,
@@ -958,6 +953,7 @@ def main() -> None:
                 batch_size=args.batch_size,
                 lr=args.lr,
                 device=device,
+                train_t=args.train_t,
             )
 
             cal_info: Optional[Dict[str, Any]] = None
@@ -965,10 +961,10 @@ def main() -> None:
                 cal_info = model.calibrate_thresholds_from_loader(cal_batches)
                 print(f"  [Calibrated {mname} s={seed} on AB/CD] { {k: v for k, v in cal_info.items() if k != 'stats'} }", flush=True)
 
-            ckpt_path = CKPT_VEL_DIR / f"{mname}_s{seed}.pt"
+            ckpt_path = args.ckpt_dir / f"{mname}_s{seed}.pt"
             torch.save(model.state_dict(), ckpt_path)
 
-            # Evaluate V1..V5 + C1
+            # Evaluate V1.V5 + C1
             v1_res: Dict[str, Any] = {}
             for k in speed_ks:
                 sk = f"k{k}"
@@ -1029,8 +1025,10 @@ def main() -> None:
             "device": str(device),
             "torch_version": torch.__version__,
             "seeds": list(args.seeds),
+            "models": run_models,
             "steps": args.steps,
             "batch_size": args.batch_size,
+            "train_t": args.train_t,
             "lr": args.lr,
             "eval_n": args.eval_n,
             "train_audit": train_audit,
@@ -1039,9 +1037,13 @@ def main() -> None:
         "per_seed": per_seed,
         "summary": summary,
     }
-    OUT_JSON.write_text(json.dumps(out_obj, indent=2), encoding="utf-8")
-    plot_fig7_vel_extrap(out_obj, OUT_FIG)
-    print(f"\nALL VELOCITY EXTRAPOLATION RUNS DONE in {out_obj['meta']['wall_time_sec']:.1f}s! Saved {OUT_JSON} and {OUT_FIG}.", flush=True)
+    args.out_json.write_text(json.dumps(out_obj, indent=2), encoding="utf-8")
+    if all(m in summary for m in VEL_MODELS):
+        args.out_fig.parent.mkdir(parents=True, exist_ok=True)
+        plot_fig7_vel_extrap(out_obj, args.out_fig)
+        print(f"\nALL VELOCITY EXTRAPOLATION RUNS DONE in {out_obj['meta']['wall_time_sec']:.1f}s! Saved {args.out_json} and {args.out_fig}.", flush=True)
+    else:
+        print(f"\nALL VELOCITY EXTRAPOLATION RUNS DONE in {out_obj['meta']['wall_time_sec']:.1f}s! Saved {args.out_json}.", flush=True)
 
 
 if __name__ == "__main__":

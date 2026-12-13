@@ -1,10 +1,4 @@
-"""Publication-quality plotting for DynString-100 experiments.
-
-Reads `results/metrics.json` and writes:
-  - results/fig1_bitter_lesson_ood.png
-  - results/fig2_c2_vs_b4_pareto.png
-  - results/fig3_diagnostics_and_c1.png
-"""
+"""Plot DynString-100 ladder, Pareto frontier, and OOD diagnostic figures."""
 
 from __future__ import annotations
 
@@ -60,7 +54,7 @@ def plot_fig1_bitter_lesson(metrics: dict[str, Any], out_path: Path) -> None:
 
     fig, axes = plt.subplots(1, 3, figsize=(16.5, 4.8))
 
-    # --- Panel A: 5-model Bitter-Lesson Ladder on T2 (Sparse vs Balanced OOD XY + ID AB) ---
+    # Panel A: 5-model Bitter-Lesson Ladder on T2 (Sparse vs Balanced OOD XY + ID AB)
     ax = axes[0]
     order = ["M0a", "M0b", "M0c", "M1-Soft", "M1-Hard"]
     labels, xy_sparse, xy_bal, ab_all = [], [], [], []
@@ -96,7 +90,7 @@ def plot_fig1_bitter_lesson(metrics: dict[str, Any], out_path: Path) -> None:
     ax.set_title("A. Bitter-Lesson Ladder (T2: AB+CD)")
     ax.legend(loc="upper center", ncol=1, fontsize=7.8, frameon=True, framealpha=0.92)
 
-    # --- Panel B: Alphabet Diversity T2 (2-pair) vs T3 (8-pair) ---
+    # Panel B: Alphabet Diversity T2 (2-pair) vs T3 (8-pair)
     ax = axes[1]
     div_models = ["M0b", "M0c", "M1-Soft"]
     t2_vals, t3_vals, t2_bal, t3_bal, present = [], [], [], [], []
@@ -131,7 +125,7 @@ def plot_fig1_bitter_lesson(metrics: dict[str, Any], out_path: Path) -> None:
     ax.set_title("B. Training Diversity Scaling (2 vs. 8 Pairs)")
     ax.legend(loc="upper left", fontsize=7.5, frameon=True, framealpha=0.9)
 
-    # --- Panel C: Training Trajectories (OOD XY + WD=0 vs WD=1e-2 ICL Transience Check) ---
+    # Panel C: Training Trajectories (OOD XY + WD=0 vs WD=1e-2 ICL Transience Check)
     ax = axes[2]
     palette = {
         "M0b_T2_wd1e-2": ("M0b (T2, WD=1e-2)", "#8172B3", "-"),
@@ -195,7 +189,7 @@ def plot_fig2_c2_vs_b4_pareto(metrics: dict[str, Any], out_path: Path) -> None:
         "M4-EYaad_soft": ("M4 E-Yaad (Soft)", "#66C2A5", "*", "--"),
     }
 
-    # --- Panel A: C2a Glitch Recovery vs B4-Stride Recovery Steps ---
+    # Panel A: C2a Glitch Recovery vs B4-Stride Recovery Steps
     ax = axes[0]
     for skey, (lbl, col, mk, ls) in sweep_styles.items():
         pts = pareto.get(skey, [])
@@ -222,7 +216,7 @@ def plot_fig2_c2_vs_b4_pareto(metrics: dict[str, Any], out_path: Path) -> None:
     ax.set_xlim(0.85, 4.8)
     ax.legend(loc="lower left", fontsize=7.2, ncol=2, frameon=True, framealpha=0.92)
 
-    # --- Panel B: C2a Glitch Recovery vs B4-Boundary (WRAP->BOUNCE) Post-Shift Accuracy ---
+    # Panel B: C2a Glitch Recovery vs B4-Boundary (WRAP->BOUNCE) Post-Shift Accuracy
     ax = axes[1]
     for skey, (lbl, col, mk, ls) in sweep_styles.items():
         pts = pareto.get(skey, [])
@@ -250,7 +244,7 @@ def plot_fig2_c2_vs_b4_pareto(metrics: dict[str, Any], out_path: Path) -> None:
     ax.set_ylim(88.5, 100.8)
     ax.legend(loc="lower left", fontsize=7.2, ncol=2, frameon=True, framealpha=0.92)
 
-    # --- Panel C: Post-obs_t Lag Recovery Curve on B4-Stride & B4-Boundary ---
+    # Panel C: Post-obs_t Lag Recovery Curve on B4-Stride & B4-Boundary
     ax = axes[2]
     curve_keys = [
         ("M1-Hard", "M1-Hard (Static)", "#4C72B0", ":"),
@@ -287,7 +281,7 @@ def plot_fig3_diagnostics_and_c1(metrics: dict[str, Any], out_path: Path) -> Non
 
     fig, axes = plt.subplots(1, 3, figsize=(17.0, 5.0))
 
-    # --- Panel A: C1 Quirk Probability-Mass Leakage ΔP(77|42) ---
+    # Panel A: C1 Quirk Probability-Mass Leakage ΔP(77|42)
     ax = axes[0]
     c1_items: list[tuple[str, float, float, float]] = []
     # Gather key models from Track 1 & Track 2
@@ -335,7 +329,7 @@ def plot_fig3_diagnostics_and_c1(metrics: dict[str, Any], out_path: Path) -> Non
     ax.set_title("A. C1 Spurious Quirk Leakage (Lower = Less Memorized)")
     ax.legend(loc="upper right", fontsize=7.8, frameon=True, framealpha=0.9)
 
-    # --- Panel B: M3 / M4 Representation Diagnostics ---
+    # Panel B: M3 / M4 Representation Diagnostics
     ax = axes[1]
     diag_keys = [
         ("M3-Amort (H)", track2.get("M3-Amort_hard")),
@@ -369,7 +363,7 @@ def plot_fig3_diagnostics_and_c1(metrics: dict[str, Any], out_path: Path) -> Non
     ax.set_title("B. M3/M4 Latent-Rule Diagnostics & Causal z*-Swap")
     ax.legend(loc="lower right", fontsize=7.5, frameon=True, framealpha=0.9)
 
-    # --- Panel C: Suite B & C Summary Heatmap across Track 2 Models ---
+    # Panel C: Suite B & C Summary Heatmap across Track 2 Models
     ax = axes[2]
     hm_models = [
         ("M1-Hard", track2.get("M1-Hard")),
@@ -447,9 +441,12 @@ def generate_all_plots(metrics_path: str | Path, out_dir: str | Path) -> list[Pa
 
 
 def main() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    default_metrics = repo_root / "results" / "metrics.json"
+    default_out_dir = repo_root / "results" / "figures"
     parser = argparse.ArgumentParser(description="Plot DynString-100 experiment figures.")
-    parser.add_argument("--metrics", type=str, default="results/metrics.json")
-    parser.add_argument("--out-dir", type=str, default="results")
+    parser.add_argument("--metrics", type=Path, default=default_metrics)
+    parser.add_argument("--out-dir", type=Path, default=default_out_dir)
     args = parser.parse_args()
     paths = generate_all_plots(args.metrics, args.out_dir)
     for p in paths:
